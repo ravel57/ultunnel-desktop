@@ -29,9 +29,10 @@ use crate::helper::install_helper_if_needed;
 use crate::helper::install_privileged_helper;
 #[cfg(target_os = "macos")]
 use crate::macos_smjobbless;
-use crate::singbox::CLASH_API_VERSION_URL;
+use crate::singbox::clash_api_addr;
 use crate::singbox::clash_api_client;
 use crate::singbox::clash_api_secret;
+use crate::singbox::clash_api_url;
 #[cfg(windows)]
 use crate::singbox::CREATE_NO_WINDOW;
 use crate::singbox::config::write_singbox_config;
@@ -494,7 +495,7 @@ pub async fn singbox_start_platform(app: AppHandle, state: SharedState<'_>) -> R
             return Err(describe_singbox_failure(
                 &app,
                 &state_arc,
-                "sing-box запустился, но Clash API на 127.0.0.1:9090 не ответил",
+                &format!("sing-box запустился, но Clash API на {} не ответил", clash_api_addr()),
             ));
         }
 
@@ -539,7 +540,7 @@ pub async fn singbox_start_platform(app: AppHandle, state: SharedState<'_>) -> R
             return Err(describe_singbox_failure(
                 &app,
                 &state_arc,
-                "sing-box запустился, но Clash API на 127.0.0.1:9090 не ответил",
+                &format!("sing-box запустился, но Clash API на {} не ответил", clash_api_addr()),
             ));
         }
 
@@ -596,26 +597,17 @@ pub(crate) struct VersionResponse {
 /// Отвечает ли сейчас кто-нибудь на Clash API (127.0.0.1:9090). Возвращает версию ядра, если да.
 #[cfg(target_os = "macos")]
 async fn clash_api_running_version() -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(400))
-        .build()
-        .ok()?;
-    let r = client
-        .get(CLASH_API_VERSION_URL)
+    let r = clash_api_client()
+        .get(clash_api_url("/version"))
         .bearer_auth(clash_api_secret())
+        .timeout(Duration::from_millis(400))
         .send()
         .await
         .ok()?;
     if !r.status().is_success() {
         return None;
     }
-    Some(
-        r.json::<VersionResponse>()
-            .await
-            .ok()
-            .and_then(|v| v.version)
-            .unwrap_or_else(|| "неизвестна".into()),
-    )
+    r.json::<VersionResponse>().await.ok()?.version
 }
 
 /// Останавливает sing-box, оставшийся от прошлого запуска (например, после переустановки
@@ -653,6 +645,7 @@ pub(crate) async fn stop_stale_singbox_macos() -> Result<(), String> {
 
 pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
     let client = clash_api_client();
+    let url = clash_api_url("/version");
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
     let mut attempts = 0u32;
@@ -661,25 +654,31 @@ pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
     while Instant::now() < deadline {
         attempts += 1;
         match client
-            .get(CLASH_API_VERSION_URL)
+            .get(&url)
             .bearer_auth(clash_api_secret())
             .timeout(Duration::from_millis(800))
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => {
-                let version = r
-                    .json::<VersionResponse>()
-                    .await
-                    .ok()
-                    .and_then(|v| v.version);
-                info!(
-                    "Clash API ответил через {} мс (попыток: {}), версия ядра: {}",
-                    started.elapsed().as_millis(),
-                    attempts,
-                    version.as_deref().unwrap_or("неизвестна")
-                );
-                return true;
+                match r.json::<VersionResponse>().await.ok().and_then(|v| v.version) {
+                    Some(version) => {
+                        info!(
+                            "Clash API ({}) ответил через {} мс (попыток: {}), версия ядра: {}",
+                            clash_api_addr(),
+                            started.elapsed().as_millis(),
+                            attempts,
+                            version
+                        );
+                        return true;
+                    }
+                    None => {
+                        last_problem = format!(
+                            "на {} ответил HTTP 200, но не JSON Clash API (порт занят другим процессом?)",
+                            clash_api_addr()
+                        );
+                    }
+                }
             }
             Ok(r) => last_problem = format!("HTTP {}", r.status()),
             Err(e) => last_problem = e.to_string(),
@@ -689,8 +688,11 @@ pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
     }
 
     error!(
-        "Clash API не ответил за {} мс (попыток: {}), последняя ошибка: {}",
-        timeout_ms, attempts, last_problem
+        "Clash API ({}) не ответил за {} мс (попыток: {}), последняя ошибка: {}",
+        clash_api_addr(),
+        timeout_ms,
+        attempts,
+        last_problem
     );
     false
 }

@@ -520,7 +520,10 @@ pub(crate) async fn start_singbox_for_check(
             return Err(describe_singbox_failure(
                 &app,
                 state,
-                "sing-box запустился, но Clash API на 127.0.0.1:9090 не ответил",
+                &format!(
+                    "sing-box запустился, но Clash API на {} не ответил",
+                    crate::singbox::clash_api_addr()
+                ),
             ));
         }
 
@@ -563,7 +566,10 @@ pub(crate) async fn start_singbox_for_check(
             return Err(describe_singbox_failure(
                 &app,
                 state,
-                "sing-box запустился, но Clash API на 127.0.0.1:9090 не ответил",
+                &format!(
+                    "sing-box запустился, но Clash API на {} не ответил",
+                    crate::singbox::clash_api_addr()
+                ),
             ));
         }
 

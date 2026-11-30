@@ -7,8 +7,7 @@ use tracing::warn;
 
 use crate::singbox::clash_api_client;
 use crate::singbox::clash_api_secret;
-
-const CONNECTIONS_URL: &str = "http://127.0.0.1:9090/connections";
+use crate::singbox::clash_api_url;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -99,7 +98,7 @@ pub(crate) fn parse_connections(body: &Value) -> ConnectionsSnapshot {
 #[tauri::command]
 pub async fn get_connections() -> Result<ConnectionsSnapshot, String> {
     let body = client()
-        .get(CONNECTIONS_URL)
+        .get(clash_api_url("/connections"))
         .bearer_auth(clash_api_secret())
         .send()
         .await
@@ -113,14 +112,15 @@ pub async fn get_connections() -> Result<ConnectionsSnapshot, String> {
 /// Закрывает одно соединение (`id`) или все, если `id` не задан.
 #[tauri::command]
 pub async fn close_connection(id: Option<String>) -> Result<(), String> {
+    let base = clash_api_url("/connections");
     let url = match &id {
         Some(id) if !id.trim().is_empty() => {
             if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 return Err("Некорректный id соединения".into());
             }
-            format!("{CONNECTIONS_URL}/{id}")
+            format!("{base}/{id}")
         }
-        _ => CONNECTIONS_URL.to_string(),
+        _ => base,
     };
     let r = client()
         .delete(url)

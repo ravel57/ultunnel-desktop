@@ -24,15 +24,13 @@ use tauri::AppHandle;
 use tracing::info;
 use tracing::warn;
 
-use crate::singbox::CLASH_API_VERSION_URL;
 use crate::singbox::clash_api_client;
 use crate::singbox::clash_api_secret;
+use crate::singbox::clash_api_url;
 use crate::singbox::clash_stream_client;
 use crate::singbox::process::VersionResponse;
 use crate::state::EXITING;
 
-const CLASH_API_TRAFFIC_URL: &str = "http://127.0.0.1:9090/traffic";
-const CLASH_API_CONNECTIONS_URL: &str = "http://127.0.0.1:9090/connections";
 /// Если UI не запрашивал статистику дольше 10 с, фоновый стрим /traffic закрывается.
 const TRAFFIC_IDLE_TIMEOUT_MS: u64 = 10_000;
 
@@ -95,7 +93,7 @@ fn ensure_traffic_stream() {
             }
 
             let resp = match client
-                .get(CLASH_API_TRAFFIC_URL)
+                .get(clash_api_url("/traffic"))
                 .bearer_auth(clash_api_secret())
                 .send()
                 .await
@@ -161,7 +159,7 @@ pub async fn get_dashboard_stats(_app: AppHandle) -> Result<DashboardStats, Stri
     let client = clash_api_client();
 
     let connections_resp = match client
-        .get(CLASH_API_CONNECTIONS_URL)
+        .get(clash_api_url("/connections"))
         .bearer_auth(clash_api_secret())
         .send()
         .await
@@ -193,27 +191,39 @@ pub async fn get_dashboard_stats(_app: AppHandle) -> Result<DashboardStats, Stri
         }
     };
 
+    let connections = match connections_resp.json::<ConnectionsResponse>().await {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(mut v) = CACHED_VERSION.lock() {
+                *v = None;
+            }
+            if !DASHBOARD_FAILING.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "Статистика недоступна: Clash API ({}) вернул некорректный JSON: {}",
+                    clash_api_url("/connections"),
+                    e
+                );
+            }
+            return Err(format!("connections parse failed: {}", e));
+        }
+    };
+
     if DASHBOARD_FAILING.swap(false, Ordering::Relaxed) {
         info!("Статистика снова доступна: Clash API отвечает");
     }
 
     ensure_traffic_stream();
 
-    let connections = connections_resp
-        .json::<ConnectionsResponse>()
-        .await
-        .unwrap_or(ConnectionsResponse { connections: None });
-
     let cached_version = CACHED_VERSION.lock().ok().and_then(|v| v.clone());
     let version = match cached_version {
         Some(v) => Some(v),
         None => match client
-            .get(CLASH_API_VERSION_URL)
+            .get(clash_api_url("/version"))
             .bearer_auth(clash_api_secret())
             .send()
             .await
         {
-            Ok(resp) => match resp.json::<VersionResponse>().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<VersionResponse>().await {
                 Ok(v) => {
                     if let Ok(mut cache) = CACHED_VERSION.lock() {
                         *cache = v.version.clone();
@@ -222,7 +232,7 @@ pub async fn get_dashboard_stats(_app: AppHandle) -> Result<DashboardStats, Stri
                 }
                 Err(_) => None,
             },
-            Err(_) => None,
+            _ => None,
         },
     };
 

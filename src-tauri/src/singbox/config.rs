@@ -99,10 +99,11 @@ pub(crate) fn ensure_clash_api(cfg: &mut Value) {
         None => return,
     };
 
+    let port = crate::singbox::pick_clash_api_port();
     experimental_obj.insert(
         "clash_api".to_string(),
         json!({
-            "external_controller": "127.0.0.1:9090",
+            "external_controller": format!("127.0.0.1:{port}"),
             "secret": crate::singbox::clash_api_secret()
         }),
     );

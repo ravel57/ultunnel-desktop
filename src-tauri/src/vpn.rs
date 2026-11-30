@@ -26,6 +26,7 @@ use crate::configs::select_profile_internal;
 use crate::settings::AppOptions;
 use crate::settings::LocalSettings;
 use crate::singbox::clash_api_secret;
+use crate::singbox::clash_api_url;
 use crate::singbox::diagnostics::first_line;
 use crate::singbox::diagnostics::singbox_pids;
 use crate::singbox::process::singbox_start_platform;
@@ -469,7 +470,7 @@ pub(crate) enum Health {
 
 /// Some(true/false) — ответ outbound'а; None — проверка невозможна (тег не найден и т.п.).
 fn outbound_delay_ok(client: &reqwest::blocking::Client, tag: &str) -> Option<bool> {
-    let mut url = reqwest::Url::parse("http://127.0.0.1:9090/proxies").ok()?;
+    let mut url = reqwest::Url::parse(&clash_api_url("/proxies")).ok()?;
     url.path_segments_mut().ok()?.push(tag).push("delay");
     url.query_pairs_mut()
         .append_pair("timeout", "5000")
@@ -530,6 +531,9 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
             if let Ok(dir) = app.path().app_data_dir() {
                 if let Ok(text) = std::fs::read_to_string(dir.join("singbox.json")) {
                     if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(port) = crate::singbox::parse_clash_api_port_from_config(&cfg) {
+                            crate::singbox::set_clash_api_port(port);
+                        }
                         let (proxy_tag, direct_tag) = crate::singbox::routing::health_check_tags(&cfg);
                         set_health_tags(proxy_tag, direct_tag);
                     }

@@ -17,8 +17,8 @@ use tracing::info;
 use tracing::warn;
 
 use crate::logging::app_log_path;
-use crate::singbox::CLASH_API_VERSION_URL;
 use crate::singbox::clash_api_secret;
+use crate::singbox::clash_api_url;
 use crate::singbox::config::preflight_check_config;
 use crate::singbox::profile_check::PROFILE_CHECKING;
 use crate::state::APP_HANDLE;
@@ -186,6 +186,7 @@ pub(crate) fn spawn_singbox_watchdog(state: Arc<AppState>) {
         .name("singbox-watchdog".to_string())
         .spawn(move || {
             let client = match reqwest::blocking::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(2))
                 .build()
             {
@@ -196,6 +197,7 @@ pub(crate) fn spawn_singbox_watchdog(state: Arc<AppState>) {
                 }
             };
             let health_client = reqwest::blocking::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(8))
                 .build()
                 .ok();
@@ -220,11 +222,14 @@ pub(crate) fn spawn_singbox_watchdog(state: Arc<AppState>) {
                 tick += 1;
 
                 let alive = client
-                    .get(CLASH_API_VERSION_URL)
+                    .get(clash_api_url("/version"))
                     .bearer_auth(clash_api_secret())
                     .send()
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false);
+                    .ok()
+                    .filter(|r| r.status().is_success())
+                    .and_then(|r| r.json::<crate::singbox::process::VersionResponse>().ok())
+                    .and_then(|v| v.version)
+                    .is_some();
                 if alive {
                     if misses >= 2 {
                         info!("Clash API снова отвечает, ядро sing-box работает штатно");
