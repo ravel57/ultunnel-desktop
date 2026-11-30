@@ -1,13 +1,12 @@
 //! Активные соединения ядра (Clash API /connections): просмотр и закрытие.
 
-use std::time::Duration;
-
 use serde::Serialize;
 use serde_json::Value;
 use tracing::info;
 use tracing::warn;
 
-use crate::singbox::CLASH_API_SECRET;
+use crate::singbox::clash_api_client;
+use crate::singbox::clash_api_secret;
 
 const CONNECTIONS_URL: &str = "http://127.0.0.1:9090/connections";
 
@@ -38,11 +37,8 @@ pub struct ConnectionsSnapshot {
     pub connections: Vec<ConnectionView>,
 }
 
-fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())
+fn client() -> &'static reqwest::Client {
+    clash_api_client()
 }
 
 fn str_of(v: &Value, key: &str) -> String {
@@ -102,9 +98,9 @@ pub(crate) fn parse_connections(body: &Value) -> ConnectionsSnapshot {
 
 #[tauri::command]
 pub async fn get_connections() -> Result<ConnectionsSnapshot, String> {
-    let body = client()?
+    let body = client()
         .get(CONNECTIONS_URL)
-        .bearer_auth(CLASH_API_SECRET)
+        .bearer_auth(clash_api_secret())
         .send()
         .await
         .map_err(|e| format!("Clash API недоступен: {}", e.without_url()))?
@@ -126,9 +122,9 @@ pub async fn close_connection(id: Option<String>) -> Result<(), String> {
         }
         _ => CONNECTIONS_URL.to_string(),
     };
-    let r = client()?
+    let r = client()
         .delete(url)
-        .bearer_auth(CLASH_API_SECRET)
+        .bearer_auth(clash_api_secret())
         .send()
         .await
         .map_err(|e| format!("Clash API недоступен: {}", e.without_url()))?;

@@ -940,6 +940,7 @@ export default defineComponent({
 
 		connectionsOpen: false,
 		connectionsLoaded: false,
+		connectionsLoading: false,
 		connections: [] as ConnectionView[],
 		connectionsSearch: '' as string,
 		connectionsError: '' as string,
@@ -965,6 +966,7 @@ export default defineComponent({
 
 		trafficHistory: [] as TrafficPoint[],
 		statsTimer: null as number | null,
+		statsLoading: false,
 
 		profiles: [] as string[],
 		selectedProfile: '' as string,
@@ -1588,6 +1590,8 @@ export default defineComponent({
 		},
 
 		async loadDashboardStats() {
+			if (this.statsLoading) return
+			this.statsLoading = true
 			try {
 				const stats = await invoke<DashboardStats>('get_dashboard_stats')
 
@@ -1612,6 +1616,8 @@ export default defineComponent({
 				this.dashboard.upBps = 0
 				this.dashboard.downBps = 0
 				this.dashboard.coreVersion = '—'
+			} finally {
+				this.statsLoading = false
 			}
 		},
 
@@ -1739,6 +1745,8 @@ export default defineComponent({
 				this.connectionsLoaded = true
 				return
 			}
+			if (this.connectionsLoading) return
+			this.connectionsLoading = true
 			try {
 				const snap = await invoke<ConnectionsSnapshot>('get_connections')
 				this.connections = Array.isArray(snap?.connections) ? snap.connections : []
@@ -1746,6 +1754,7 @@ export default defineComponent({
 			} catch (e: any) {
 				this.connectionsError = String(e)
 			} finally {
+				this.connectionsLoading = false
 				this.connectionsLoaded = true
 			}
 		},

@@ -7,8 +7,9 @@ use std::process::Command;
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::thread::sleep;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -28,8 +29,9 @@ use crate::helper::install_helper_if_needed;
 use crate::helper::install_privileged_helper;
 #[cfg(target_os = "macos")]
 use crate::macos_smjobbless;
-use crate::singbox::CLASH_API_SECRET;
 use crate::singbox::CLASH_API_VERSION_URL;
+use crate::singbox::clash_api_client;
+use crate::singbox::clash_api_secret;
 #[cfg(windows)]
 use crate::singbox::CREATE_NO_WINDOW;
 use crate::singbox::config::write_singbox_config;
@@ -376,13 +378,21 @@ pub(crate) fn is_singbox_running_windows() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn wait_singbox_running_windows(timeout_ms: u64) -> bool {
+pub(crate) async fn wait_singbox_running_windows(
+    timeout_ms: u64,
+    runas_finished: &AtomicBool,
+) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
         if is_singbox_running_windows() {
             return true;
         }
-        sleep(Duration::from_millis(120));
+        // Если runas уже завершился (пользователь отклонил UAC или ядро сразу упало),
+        // нет смысла ждать до конца таймаута.
+        if runas_finished.load(Ordering::SeqCst) {
+            return is_singbox_running_windows();
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
     }
     false
 }
@@ -505,13 +515,17 @@ pub async fn singbox_start_platform(app: AppHandle, state: SharedState<'_>) -> R
         // tasklist/Clash API ниже.
         let app_for_runas = app.clone();
         let cfg_path_for_runas = cfg_path_str.clone();
+        let runas_finished = Arc::new(AtomicBool::new(false));
+        let runas_finished_bg = runas_finished.clone();
         std::thread::spawn(move || {
             if let Err(e) = singbox_start_admin(app_for_runas, cfg_path_for_runas) {
                 error!("Запуск sing-box через runas завершился с ошибкой: {}", e);
             }
+            runas_finished_bg.store(true, Ordering::SeqCst);
         });
 
-        if !wait_singbox_running_windows(2500) {
+        // 15 с на подтверждение UAC пользователем; при отказе UAC завершается сразу.
+        if !wait_singbox_running_windows(15_000, &runas_finished).await {
             state.running.store(false, Ordering::Relaxed);
             return Err(describe_singbox_failure(
                 &app,
@@ -588,7 +602,7 @@ async fn clash_api_running_version() -> Option<String> {
         .ok()?;
     let r = client
         .get(CLASH_API_VERSION_URL)
-        .bearer_auth(CLASH_API_SECRET)
+        .bearer_auth(clash_api_secret())
         .send()
         .await
         .ok()?;
@@ -630,7 +644,7 @@ pub(crate) async fn stop_stale_singbox_macos() -> Result<(), String> {
                 info!("Оставшийся процесс sing-box остановлен (попытка {})", attempt);
                 return Ok(());
             }
-            sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
     error!("Не удалось остановить оставшийся процесс sing-box: Clash API всё ещё отвечает");
@@ -638,7 +652,7 @@ pub(crate) async fn stop_stale_singbox_macos() -> Result<(), String> {
 }
 
 pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
-    let client = reqwest::Client::new();
+    let client = clash_api_client();
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
     let mut attempts = 0u32;
@@ -648,7 +662,8 @@ pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
         attempts += 1;
         match client
             .get(CLASH_API_VERSION_URL)
-            .bearer_auth(CLASH_API_SECRET)
+            .bearer_auth(clash_api_secret())
+            .timeout(Duration::from_millis(800))
             .send()
             .await
         {
@@ -670,7 +685,7 @@ pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
             Err(e) => last_problem = e.to_string(),
         }
 
-        sleep(Duration::from_millis(150));
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     error!(

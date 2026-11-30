@@ -10,9 +10,21 @@ pub mod routing;
 pub mod routing_io;
 pub mod stats;
 
+use std::collections::hash_map::RandomState;
+use std::fs;
+use std::hash::BuildHasher;
+use std::hash::Hasher;
+use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
+use sha2::Digest;
+use sha2::Sha256;
 use tauri::AppHandle;
+use tracing::warn;
 
 #[cfg(target_os = "macos")]
 use crate::helper::singbox_bin_path;
@@ -22,7 +34,84 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub(crate) const CLASH_API_VERSION_URL: &str = "http://127.0.0.1:9090/version";
 
-pub(crate) const CLASH_API_SECRET: &str = "ultunnel-local-secret";
+static CLASH_API_SECRET: OnceLock<String> = OnceLock::new();
+
+fn generate_random_secret() -> String {
+    let mut hasher = Sha256::new();
+    for _ in 0..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(std::process::id() as u64);
+        hasher.update(h.finish().to_le_bytes());
+    }
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.update(d.as_nanos().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Загружает или создаёт уникальный локальный секрет Clash API в `app_data_dir/clash-secret`
+/// (вместо публичной захардкоженной константы). Персистентность файла позволяет после
+/// перезапуска приложения на Windows снова подключиться к уже запущенному `sing-box.exe`.
+pub(crate) fn init_clash_api_secret(app_data_dir: &Path) {
+    let _ = CLASH_API_SECRET.get_or_init(|| {
+        let path = app_data_dir.join("clash-secret");
+        if let Ok(existing) = fs::read_to_string(&path) {
+            let trimmed = existing.trim();
+            if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return trimmed.to_string();
+            }
+        }
+        let secret = generate_random_secret();
+        if let Err(e) = fs::create_dir_all(app_data_dir).and_then(|_| fs::write(&path, &secret)) {
+            warn!("Не удалось сохранить clash-secret ({}): {}", path.display(), e);
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+        secret
+    });
+}
+
+pub(crate) fn clash_api_secret() -> &'static str {
+    CLASH_API_SECRET
+        .get_or_init(generate_random_secret)
+        .as_str()
+}
+
+/// Общий HTTP-клиент для коротких запросов к локальному Clash API (keep-alive + таймауты).
+pub(crate) fn clash_api_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(800))
+            .timeout(Duration::from_secs(3))
+            .pool_max_idle_per_host(2)
+            .build()
+            .expect("failed to build Clash API reqwest client")
+    })
+}
+
+/// HTTP-клиент для долгоживущих стримов Clash API (/traffic): без общего request timeout,
+/// таймаут чтения контролируется на стороне потребителя потока.
+pub(crate) fn clash_stream_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(800))
+            .pool_max_idle_per_host(1)
+            .build()
+            .expect("failed to build Clash stream reqwest client")
+    })
+}
 
 pub(crate) fn singbox_exe_path(app: &AppHandle) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;

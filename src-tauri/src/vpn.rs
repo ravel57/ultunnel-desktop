@@ -25,7 +25,7 @@ use crate::configs::refresh_configs;
 use crate::configs::select_profile_internal;
 use crate::settings::AppOptions;
 use crate::settings::LocalSettings;
-use crate::singbox::CLASH_API_SECRET;
+use crate::singbox::clash_api_secret;
 use crate::singbox::diagnostics::first_line;
 use crate::singbox::diagnostics::singbox_pids;
 use crate::singbox::process::singbox_start_platform;
@@ -474,7 +474,7 @@ fn outbound_delay_ok(client: &reqwest::blocking::Client, tag: &str) -> Option<bo
     url.query_pairs_mut()
         .append_pair("timeout", "5000")
         .append_pair("url", HEALTH_URL);
-    match client.get(url).bearer_auth(CLASH_API_SECRET).send() {
+    match client.get(url).bearer_auth(clash_api_secret()).send() {
         Ok(r) if r.status().is_success() => Some(true),
         Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => None,
         Ok(_) => Some(false),
@@ -490,9 +490,11 @@ pub(crate) fn check_health(client: &reqwest::blocking::Client) -> Health {
     match outbound_delay_ok(client, &proxy) {
         None => Health::Unknown,
         Some(true) => Health::Ok,
-        Some(false) => match direct.and_then(|d| outbound_delay_ok(client, &d)) {
-            Some(false) => Health::Offline,
-            _ => Health::ProxyDown,
+        Some(false) => match direct.map(|d| outbound_delay_ok(client, &d)) {
+            Some(Some(false)) => Health::Offline,
+            Some(Some(true)) | None => Health::ProxyDown,
+            // Запрос к Clash API на проверку direct не удался — не запускаем ложный реконнект
+            Some(None) => Health::Unknown,
         },
     }
 }
@@ -525,6 +527,14 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
             info!("sing-box уже запущен при старте приложения — считаем VPN включённым");
             state.running.store(true, Ordering::Relaxed);
             USER_WANTS_RUNNING.store(true, Ordering::SeqCst);
+            if let Ok(dir) = app.path().app_data_dir() {
+                if let Ok(text) = std::fs::read_to_string(dir.join("singbox.json")) {
+                    if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) {
+                        let (proxy_tag, direct_tag) = crate::singbox::routing::health_check_tags(&cfg);
+                        set_health_tags(proxy_tag, direct_tag);
+                    }
+                }
+            }
         }
     }
 

@@ -579,16 +579,38 @@ try {{
         }}
         throw
     }}
+    $backup = Join-Path ([IO.Path]::GetDirectoryName($src)) ('backup-' + [guid]::NewGuid().ToString('N'))
+    $copied = New-Object System.Collections.Generic.List[string]
     $files = Get-ChildItem -LiteralPath $src -Recurse -File | Where-Object {{ $_.Extension -ne '.pdb' }}
-    foreach ($f in $files) {{
-        $rel = $f.FullName.Substring($src.Length).TrimStart('\')
-        $target = [IO.Path]::Combine($dst, $rel)
-        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-        # sing-box.exe/libcronet.dll могут освобождаться не сразу после остановки VPN
-        for ($i = 0; $i -lt 40; $i++) {{
-            try {{ [IO.File]::Copy($f.FullName, $target, $true); break }}
-            catch {{ if ($i -eq 39) {{ throw }}; Start-Sleep -Milliseconds 500 }}
+    try {{
+        foreach ($f in $files) {{
+            $rel = $f.FullName.Substring($src.Length).TrimStart('\')
+            $target = [IO.Path]::Combine($dst, $rel)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            if ([IO.File]::Exists($target)) {{
+                $bak = [IO.Path]::Combine($backup, $rel)
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($bak))
+                [IO.File]::Copy($target, $bak, $true)
+            }}
+            # sing-box.exe/libcronet.dll могут освобождаться не сразу после остановки VPN
+            for ($i = 0; $i -lt 40; $i++) {{
+                try {{ [IO.File]::Copy($f.FullName, $target, $true); $copied.Add($rel); break }}
+                catch {{ if ($i -eq 39) {{ throw }}; Start-Sleep -Milliseconds 500 }}
+            }}
         }}
+    }} catch {{
+        Log ('copy failed, rolling back ' + $copied.Count + ' files: ' + $_)
+        foreach ($rel in $copied) {{
+            $target = [IO.Path]::Combine($dst, $rel)
+            $bak = [IO.Path]::Combine($backup, $rel)
+            try {{
+                if ([IO.File]::Exists($bak)) {{ [IO.File]::Copy($bak, $target, $true) }}
+                elseif ([IO.File]::Exists($target)) {{ Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }}
+            }} catch {{ Log ('rollback failed for ' + $rel + ': ' + $_) }}
+        }}
+        throw
+    }} finally {{
+        if ([IO.Directory]::Exists($backup)) {{ Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }}
     }}
     Log ('updated ' + $files.Count + ' files in ' + $dst)
     Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue

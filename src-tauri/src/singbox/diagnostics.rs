@@ -17,8 +17,8 @@ use tracing::info;
 use tracing::warn;
 
 use crate::logging::app_log_path;
-use crate::singbox::CLASH_API_SECRET;
 use crate::singbox::CLASH_API_VERSION_URL;
+use crate::singbox::clash_api_secret;
 use crate::singbox::config::preflight_check_config;
 use crate::singbox::profile_check::PROFILE_CHECKING;
 use crate::state::APP_HANDLE;
@@ -221,7 +221,7 @@ pub(crate) fn spawn_singbox_watchdog(state: Arc<AppState>) {
 
                 let alive = client
                     .get(CLASH_API_VERSION_URL)
-                    .bearer_auth(CLASH_API_SECRET)
+                    .bearer_auth(clash_api_secret())
                     .send()
                     .map(|r| r.status().is_success())
                     .unwrap_or(false);

@@ -93,11 +93,12 @@ pub fn run() {
             log_startup_info(&handle);
 
             tray::create_tray(app)?;
-            let settings_path = handle
+            let app_data_dir = handle
                 .path()
                 .app_data_dir()
-                .expect("cannot get app data dir")
-                .join("config.json");
+                .expect("cannot get app data dir");
+            singbox::init_clash_api_secret(&app_data_dir);
+            let settings_path = app_data_dir.join("config.json");
 
             let settings = LocalSettings::load(&settings_path);
             let configs_path = configs_path_from_settings(&settings_path);

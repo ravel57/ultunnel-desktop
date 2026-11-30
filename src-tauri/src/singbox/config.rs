@@ -103,7 +103,7 @@ pub(crate) fn ensure_clash_api(cfg: &mut Value) {
         "clash_api".to_string(),
         json!({
             "external_controller": "127.0.0.1:9090",
-            "secret": "ultunnel-local-secret"
+            "secret": crate::singbox::clash_api_secret()
         }),
     );
 }
@@ -167,7 +167,7 @@ pub(crate) fn apply_singbox_logging(cfg: &mut Value, log_path: &Path) {
         .and_then(|v| v.as_object_mut())
         .unwrap();
     log.insert("disabled".to_string(), Value::Bool(false));
-    log.entry("level".to_string()).or_insert_with(|| json!("info"));
+    log.insert("level".to_string(), json!("info"));
     log.insert("timestamp".to_string(), Value::Bool(true));
     log.insert(
         "output".to_string(),
@@ -340,6 +340,8 @@ pub(crate) fn write_singbox_config(
         patch_config_for_windows(&mut v, &settings.split_routing);
     }
 
+    ensure_auto_detect_interface(&mut v);
+
     apply_split_routing(&mut v, &settings.split_routing);
     apply_socks5_inbound(
         &mut v,
@@ -394,6 +396,18 @@ pub(crate) fn write_singbox_config(
     Ok(path)
 }
 
+/// Принудительно включает `route.auto_detect_interface = true` (перезаписывая даже
+/// явное `false` из серверного шаблона). Без этого исходящие сокеты `direct` и прокси
+/// не привязываются к физическому интерфейсу и зацикливаются обратно в TUN.
+pub(crate) fn ensure_auto_detect_interface(cfg: &mut Value) {
+    if let Some(root) = cfg.as_object_mut() {
+        let route = root.entry("route").or_insert_with(|| json!({}));
+        if let Some(route_obj) = route.as_object_mut() {
+            route_obj.insert("auto_detect_interface".to_string(), Value::Bool(true));
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn patch_config_for_windows(cfg: &mut serde_json::Value, split: &SplitRoutingSettings) {
     /*    if !split.enabled {
@@ -414,15 +428,8 @@ pub(crate) fn patch_config_for_windows(cfg: &mut serde_json::Value, split: &Spli
         }
     }
 
-    // 2) Избежать лупов
-    if let Some(root) = cfg.as_object_mut() {
-        let route = root.entry("route").or_insert_with(|| serde_json::json!({}));
-        if let Some(route_obj) = route.as_object_mut() {
-            route_obj
-                .entry("auto_detect_interface".to_string())
-                .or_insert(serde_json::Value::Bool(true));
-        }
-    }
+    // 2) Избежать лупов (перезаписываем даже явное false из профиля)
+    ensure_auto_detect_interface(cfg);
 
     if split.enabled {
         if let Some(root) = cfg.as_object_mut() {
@@ -481,5 +488,23 @@ mod tests {
         assert!(msg.contains("with_naive_outbound") && msg.contains("Naive"), "{msg}");
 
         assert_eq!(describe_check_failure(""), "Ядро sing-box отклонило конфиг профиля: неизвестная ошибка");
+    }
+
+    #[test]
+    fn auto_detect_interface_overwrites_false() {
+        let mut cfg = serde_json::json!({
+            "route": { "auto_detect_interface": false, "final": "proxy" }
+        });
+        super::ensure_auto_detect_interface(&mut cfg);
+        assert_eq!(cfg["route"]["auto_detect_interface"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn singbox_logging_overrides_debug_level() {
+        let mut cfg = serde_json::json!({
+            "log": { "level": "debug" }
+        });
+        super::apply_singbox_logging(&mut cfg, std::path::Path::new("/tmp/sing-box.log"));
+        assert_eq!(cfg["log"]["level"], serde_json::json!("info"));
     }
 }

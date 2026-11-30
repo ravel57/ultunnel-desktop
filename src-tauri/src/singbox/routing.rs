@@ -846,13 +846,33 @@ pub(crate) fn tun_dns_address(cfg: &Value) -> Option<String> {
     })
 }
 
+/// Частные диапазоны, которые при обходе локальной сети исключаются из маршрутов TUN.
+/// Loopback не нужен: он в TUN не маршрутизируется. Собственная подсеть TUN (198.18.0.0/30,
+/// у старых профилей 172.19.0.0/30, fdfe:dcba:9876::/126) остаётся рабочей: её connected-маршрут
+/// уже, чем исключённый диапазон.
+const PRIVATE_CIDRS: &[&str] = &[
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
 /// Локальная сеть мимо VPN: адреса из частных диапазонов (192.168/16, 10/8, 172.16/12,
 /// fc00::/7, link-local, loopback) идут в direct, чтобы работали принтеры, NAS и роутер.
+/// Одного правила `ip_is_private → direct` мало: на Windows direct не всегда привязывается
+/// к физическому интерфейсу, его соединение к LAN-адресу снова попадает в TUN, и возникает
+/// петля (видели: SMB/QUIC к 192.168.1.x, тысячи соединений, сотни МБ/с «отдачи»). Поэтому
+/// диапазоны ещё и исключаются из маршрутов TUN: такие пакеты в TUN вообще не попадают.
 /// Повторный вызов не дублирует правило.
 pub(crate) fn apply_direct_private_ips(cfg: &mut Value) {
     let Some(root) = cfg.as_object_mut() else {
         return;
     };
+    let cidrs: Vec<String> = PRIVATE_CIDRS.iter().map(|s| s.to_string()).collect();
+    exclude_from_tun_routes(root, &cidrs);
     let direct_tag = ensure_direct_outbound(root);
     let rules = route_rules_mut(root);
     insert_rule_after_sniff(rules, json!({ "ip_is_private": true, "outbound": direct_tag }), false);
@@ -1107,5 +1127,16 @@ mod tests {
         let (proxy, direct) = health_check_tags(&cfg);
         assert_eq!(direct.as_deref(), Some("direct"));
         let _ = proxy;
+    }
+
+    #[test]
+    fn private_ips_are_excluded_from_tun_routes_once() {
+        let mut cfg = server_profile();
+        cfg["inbounds"][0]["route_exclude_address"] = json!(["84.201.147.52/32"]);
+        apply_direct_private_ips(&mut cfg);
+        apply_direct_private_ips(&mut cfg);
+        let mut expected = vec!["84.201.147.52/32".to_string()];
+        expected.extend(PRIVATE_CIDRS.iter().map(|s| s.to_string()));
+        assert_eq!(cfg["inbounds"][0]["route_exclude_address"], json!(expected));
     }
 }

@@ -3,7 +3,9 @@ use crate::settings::SplitRoutingSettings;
 use axum::extract::Query;
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::http::Method;
 use axum::http::StatusCode;
+use axum::http::header;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::get;
@@ -13,8 +15,8 @@ use axum::Router;
 use serde::Deserialize;
 use serde::Serialize;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tower_http::cors::AllowOrigin;
 use tower_http::cors::CorsLayer;
 use tracing::error;
 use tracing::info;
@@ -305,16 +307,40 @@ async fn health_handler() -> Response {
 	ok(serde_json::json!({ "status": "ok" }))
 }
 
+fn is_allowed_browser_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o.starts_with("chrome-extension://")
+        || o.starts_with("moz-extension://")
+        || o.starts_with("safari-web-extension://")
+        || o.starts_with("extension://")
+        || o == "tauri://localhost"
+        || o == "https://tauri.localhost"
+        || o == "http://localhost"
+        || o.starts_with("http://localhost:")
+        || o == "http://127.0.0.1"
+        || o.starts_with("http://127.0.0.1:")
+}
+
 pub fn spawn_browser_api(app_state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         let state = BrowserApiState { app_state };
+
+        let cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(|origin, _| {
+                origin
+                    .to_str()
+                    .map(is_allowed_browser_origin)
+                    .unwrap_or(false)
+            }))
+            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
 
         let app = Router::new()
             .route("/health", get(health_handler))
             .route("/state", get(get_state_handler))
             .route("/domain/toggle", post(toggle_domain_handler))
             .route("/tunnel-all", post(tunnel_all_handler))
-            .layer(CorsLayer::permissive())
+            .layer(cors)
             .with_state(state);
 
         let addr: SocketAddr = match BROWSER_API_BIND.parse() {
@@ -342,4 +368,23 @@ pub fn spawn_browser_api(app_state: Arc<AppState>) {
             error!("Browser API завершился с ошибкой: {}", e);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_browser_origin;
+
+    #[test]
+    fn browser_api_cors_blocks_web_origins_and_allows_extensions() {
+        assert!(is_allowed_browser_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_allowed_browser_origin("moz-extension://1234-5678"));
+        assert!(is_allowed_browser_origin("safari-web-extension://uuid"));
+        assert!(is_allowed_browser_origin("tauri://localhost"));
+        assert!(is_allowed_browser_origin("http://127.0.0.1:1420"));
+
+        assert!(!is_allowed_browser_origin("https://evil.example"));
+        assert!(!is_allowed_browser_origin("http://evil.com"));
+        assert!(!is_allowed_browser_origin("https://localhost.evil.com"));
+        assert!(!is_allowed_browser_origin("null"));
+    }
 }

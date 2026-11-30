@@ -537,6 +537,8 @@ pub(crate) async fn start_singbox_for_check(
         // через tasklist/Clash API, как и при обычном подключении.
         let app_for_runas = app.clone();
         let cfg_path_for_runas = cfg_path_str.clone();
+        let runas_finished = Arc::new(AtomicBool::new(false));
+        let runas_finished_bg = runas_finished.clone();
         std::thread::spawn(move || {
             if let Err(e) = singbox_start_admin(app_for_runas, cfg_path_for_runas) {
                 error!(
@@ -544,9 +546,10 @@ pub(crate) async fn start_singbox_for_check(
                     e
                 );
             }
+            runas_finished_bg.store(true, Ordering::SeqCst);
         });
 
-        if !wait_singbox_running_windows(2500) {
+        if !wait_singbox_running_windows(15_000, &runas_finished).await {
             state.running.store(false, Ordering::Relaxed);
             return Err(describe_singbox_failure(
                 &app,
