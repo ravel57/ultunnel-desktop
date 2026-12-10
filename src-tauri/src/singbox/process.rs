@@ -410,6 +410,10 @@ impl Drop for StartGuard<'_> {
 
 #[tauri::command]
 pub async fn singbox_start_platform(app: AppHandle, state: SharedState<'_>) -> Result<(), String> {
+    start_with_recovery_probe(app, state, None).await
+}
+
+pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState<'_>, recovery_probe_port: Option<u16>) -> Result<(), String> {
     // Защита от параллельного запуска: если singbox_start_platform уже выполняется
     // (например, из-за повторного клика до ответа первого вызова), второй вызов не
     // должен поднимать ещё один процесс sing-box — иначе оба runas-запуска дерутся
@@ -462,7 +466,7 @@ pub async fn singbox_start_platform(app: AppHandle, state: SharedState<'_>) -> R
     let started = Instant::now();
     let state_arc = state.inner().clone();
     let settings = { state.settings.lock().unwrap().clone() };
-    let cfg_path = write_singbox_config(&app, &cfg.config, &settings).map_err(|e| {
+    let cfg_path = write_singbox_config(&app, &cfg.config, &settings, recovery_probe_port).map_err(|e| {
         error!("Запуск VPN не удался: не удалось подготовить конфиг профиля {:?}: {}", selected, e);
         e
     })?;

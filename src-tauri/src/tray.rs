@@ -18,7 +18,6 @@ use tauri::tray::TrayIconBuilder;
 use tracing::info;
 use tracing::warn;
 
-use crate::configs::select_profile_internal;
 use crate::state::APP_HANDLE;
 use crate::state::AppState;
 use crate::state::EXITING;
@@ -216,20 +215,12 @@ fn on_menu_event(app: &AppHandle, id: &str) {
                 return;
             };
             info!("Трей: выбран сервер {:?}", name);
-            // ручной выбор сервера отключает автовыбор
-            if state.settings.lock().unwrap().auto_best_server {
-                crate::vpn::set_auto_best_internal(&state, false);
-            }
-            let changed = state.settings.lock().unwrap().selected_config.as_deref() != Some(name.as_str());
-            select_profile_internal(&state, &name);
-            if changed && state.running.load(Ordering::Relaxed) {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = crate::vpn::restart(&app).await;
-                });
-            } else {
-                refresh_tray();
-            }
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = crate::vpn::vpn_select_profile(app, name).await {
+                    warn!("Трей: не удалось выбрать профиль: {error}");
+                }
+            });
         }
         other => warn!("Трей: неизвестный пункт меню {:?}", other),
     }

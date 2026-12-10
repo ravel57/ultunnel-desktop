@@ -878,6 +878,47 @@ pub(crate) fn apply_direct_private_ips(cfg: &mut Value) {
     insert_rule_after_sniff(rules, json!({ "ip_is_private": true, "outbound": direct_tag }), false);
 }
 
+fn is_ipv6_block(rule: &Value) -> bool {
+    rule.as_object().is_some_and(|fields| {
+        fields.len() == 2 && fields.get("ip_version").and_then(Value::as_u64) == Some(6)
+            && fields.get("action").and_then(Value::as_str) == Some("reject")
+    })
+}
+
+pub(crate) fn blocks_ipv6(config: &Value) -> bool {
+    config.pointer("/route/rules").and_then(Value::as_array).is_some_and(|rules| rules.iter().any(is_ipv6_block))
+}
+
+/// Keep an explicit profile-wide IPv6 rejection ahead of any rules introduced by the app.
+pub(crate) fn preserve_ipv6_block(config: &mut Value) {
+    let Some(root) = config.as_object_mut() else { return };
+    if let Some(inbounds) = root.get_mut("inbounds").and_then(Value::as_array_mut) {
+        for inbound in inbounds.iter_mut().filter(|inbound| inbound.get("type").and_then(Value::as_str) == Some("tun")) {
+            if let Some(exclusions) = inbound.get_mut("route_exclude_address").and_then(Value::as_array_mut) {
+                exclusions.retain(|address| !address.as_str().is_some_and(|address| address.contains(':')));
+            }
+        }
+    }
+    let rules = route_rules_mut(root);
+    rules.retain(|rule| !is_ipv6_block(rule));
+    rules.insert(0, json!({"ip_version": 6, "action": "reject"}));
+}
+
+pub(crate) fn apply_recovery_probe(cfg: &mut Value, port: u16, proxy: &str) -> Result<(), String> {
+    const TAG: &str = "ultunnel-recovery-probe";
+    let root = cfg.as_object_mut().ok_or("Некорректный конфиг для проверки скорости")?;
+    let inbounds = root.entry("inbounds").or_insert_with(|| json!([]));
+    let inbounds = inbounds.as_array_mut().ok_or("Некорректные inbounds для проверки скорости")?;
+    if inbounds.iter().any(|inbound| inbound.get("tag").and_then(Value::as_str) == Some(TAG)) {
+        return Err("В конфиге уже используется тег проверки скорости".into());
+    }
+    inbounds.push(json!({"type": "mixed", "tag": TAG, "listen": "127.0.0.1", "listen_port": port}));
+    let rules = route_rules_mut(root);
+    let position = usize::from(rules.first().is_some_and(is_ipv6_block));
+    rules.insert(position, json!({"inbound": [TAG], "action": "route", "outbound": proxy}));
+    Ok(())
+}
+
 /// Теги outbound'ов, через которые проверяется здоровье соединения: (proxy, direct).
 pub(crate) fn health_check_tags(cfg: &Value) -> (Option<String>, Option<String>) {
     let items = |key: &str| cfg.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -899,6 +940,34 @@ mod tests {
     use super::*;
 
     const HOST: &str = "admin.ultunnel.ru";
+
+    #[test]
+    fn recovery_probe_is_local_and_uses_the_profile_before_other_rules() {
+        let mut config = server_profile();
+        preserve_ipv6_block(&mut config);
+        apply_recovery_probe(&mut config, 32123, "proxy").unwrap();
+        let probe = &config["inbounds"][1];
+        assert_eq!(probe["listen"], "127.0.0.1");
+        assert_eq!(probe["listen_port"], 32123);
+        let rule = &config["route"]["rules"][1];
+        assert_eq!(rule["inbound"][0], probe["tag"]);
+        assert_eq!(rule["outbound"], "proxy");
+        assert!(apply_recovery_probe(&mut config, 32124, "proxy").is_err());
+    }
+
+    #[test]
+    fn stock_ipv6_block_survives_split_routing_and_lan_bypass() {
+        let mut config = server_profile();
+        assert!(blocks_ipv6(&config));
+        let split = SplitRoutingSettings { enabled: true, ..Default::default() };
+        apply_split_routing(&mut config, &split);
+        apply_direct_private_ips(&mut config);
+        preserve_ipv6_block(&mut config);
+        assert!(is_ipv6_block(&config["route"]["rules"][0]));
+        let excludes = config["inbounds"][0]["route_exclude_address"].as_array().unwrap();
+        assert!(excludes.iter().any(|address| address == "10.0.0.0/8"));
+        assert!(excludes.iter().all(|address| !address.as_str().unwrap().contains(':')));
+    }
 
     /// Форма профиля, приходящего с сервера.
     fn server_profile() -> Value {

@@ -178,6 +178,7 @@ pub fn run() {
             singbox::routing_io::export_routing_settings,
             singbox::routing_io::import_routing_settings,
             vpn::vpn_connect,
+            vpn::vpn_select_profile,
             vpn::vpn_disconnect,
             vpn::vpn_restart,
             vpn::get_vpn_status,

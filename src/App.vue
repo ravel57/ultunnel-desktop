@@ -449,24 +449,30 @@
 				</button>
 			</div>
 
-			<div class="muted" v-if="appsLoading">Загрузка…</div>
-
-			<div class="appsList" v-else>
+			<div class="appsList">
+				<div v-if="configuredApps.length" class="configuredApps">
+					<div class="setting-label">Уже добавлены</div>
+					<div class="chips">
+						<span v-for="app in configuredApps" :key="app" class="chip">{{ app }}</span>
+					</div>
+				</div>
+				<div v-if="appsLoading" class="muted">Загрузка…</div>
 				<button
-					v-for="a in filteredRunningApps"
+					v-for="a in appsLoading ? [] : filteredRunningApps"
 					:key="a.pid + ':' + (a.path || a.name)"
 					class="appRow"
-					:disabled="appsMatchMode === 'path' && !a.path"
+					:disabled="!runningAppValue(a) || configuredApps.includes(runningAppValue(a))"
 					@click="addRunningApp(a)"
 				>
 					<div class="appMain">
 						<div class="appName">{{ a.name }}</div>
 						<div class="appTitle" v-if="a.title">{{ a.title }}</div>
+						<div class="appTitle" v-if="configuredApps.includes(runningAppValue(a))">Уже добавлено</div>
 					</div>
 					<div class="appPath">{{ a.path || '—' }}</div>
 				</button>
 
-				<div class="muted" v-if="!filteredRunningApps.length">
+				<div class="muted" v-if="!appsLoading && !filteredRunningApps.length">
 					Ничего не найдено
 				</div>
 			</div>
@@ -1063,14 +1069,19 @@ export default defineComponent({
 		},
 
 		async chooseProfile(name: string) {
-			if (this.checkingProfiles) return
-			// ручной выбор сервера выключает автовыбор
-			if (this.appOptions.autoBestServer) {
-				this.appOptions.autoBestServer = false
-				await this.saveAppOptions()
+			if (this.checkingProfiles || this.vpnBusy) return
+			this.vpnBusy = true
+			this.errorText = ''
+			try {
+				if (await invoke<boolean>('vpn_select_profile', {profile: name})) {
+					this.selectedProfile = name
+					this.closeProfileSheet()
+				}
+			} catch (error) {
+				this.errorText = String(error)
+			} finally {
+				this.vpnBusy = false
 			}
-			await this.onSelectProfile(name)
-			if (!this.errorText) this.closeProfileSheet()
 		},
 
 		onGlobalKeydown(e: KeyboardEvent) {
@@ -1252,16 +1263,6 @@ export default defineComponent({
 			}
 		},
 
-		async onSelectProfile(name: string) {
-			try {
-				this.errorText = ''
-				this.selectedProfile = name
-				await invoke('set_selected_profile', {profile: name}) // <-- без id
-			} catch (e: any) {
-				this.errorText = String(e)
-			}
-		},
-
 		async saveAccessKey() {
 			try {
 				this.errorText = ''
@@ -1319,7 +1320,7 @@ export default defineComponent({
 		},
 
 		async checkProfiles(full = false) {
-            if (this.checkingProfiles || this.vpnBusy) return
+			if (this.checkingProfiles || this.vpnBusy || this.vpnReconnecting) return
 			try {
 				this.errorText = ''
 				this.checkingProfiles = true
@@ -1489,12 +1490,14 @@ export default defineComponent({
 			this.appsModalTarget = null
 		},
 
+		runningAppValue(app: RunningApp): string {
+			return (this.appsMatchMode === 'path' ? app.path : app.name)?.trim() ?? ''
+		},
+
 		addRunningApp(app: RunningApp) {
 			if (!this.appsModalTarget) return
 
-			const value = this.appsMatchMode === "path"
-				? (app.path || "").trim()
-				: (app.name || "").trim()
+			const value = this.runningAppValue(app)
 
 			if (!value) return
 
@@ -1883,7 +1886,7 @@ export default defineComponent({
 		},
 
 		checkDisabled(): boolean {
-			return this.checkingProfiles || this.vpnBusy || this.loadingProfiles || this.loadingConfigs || !this.profiles.length
+			return this.checkingProfiles || this.vpnBusy || this.vpnReconnecting || this.loadingProfiles || this.loadingConfigs || !this.profiles.length
 		},
 
 		profileItems(): ProfileItemView[] {
@@ -1923,6 +1926,10 @@ export default defineComponent({
 			const total = this.profileCheckTotal || this.profiles.length || 0
 			if (!total) return 0
 			return Math.min(100, Math.round((this.profileCheckProgress / total) * 100))
+		},
+
+		configuredApps(): string[] {
+			return this.appsModalTarget ? this.split[this.appsModalTarget] : []
 		},
 
 		filteredRunningApps(): RunningApp[] {
@@ -3008,6 +3015,16 @@ input[type="checkbox"] {
 	gap: 12px;
 	overflow-y: auto;
 	min-height: 0;
+}
+
+.configuredApps {
+	display: grid;
+	gap: 8px;
+}
+
+.configuredApps .chip {
+	min-width: 0;
+	overflow-wrap: anywhere;
 }
 
 .appRow {

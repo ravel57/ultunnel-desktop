@@ -15,6 +15,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 use tauri::Emitter;
 use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_notification::NotificationExt;
 use tracing::error;
 use tracing::info;
@@ -31,7 +32,9 @@ use crate::singbox::diagnostics::first_line;
 use crate::singbox::diagnostics::singbox_pids;
 use crate::singbox::process::singbox_start_platform;
 use crate::singbox::process::singbox_stop_platform;
+use crate::singbox::process::start_with_recovery_probe;
 use crate::singbox::profile_check::PROFILE_CHECKING;
+use crate::singbox::speed_test;
 use crate::state::APP_HANDLE;
 use crate::state::AppState;
 use crate::state::EXITING;
@@ -155,13 +158,14 @@ pub(crate) fn connect_candidates(settings: &LocalSettings, configs: &[ProxyConfi
     out
 }
 
-/// Следующий по рейтингу профиль, который ещё не пробовали.
+/// Следующий профиль: сначала рейтинг, затем остальные сохранённые профили.
 pub(crate) fn next_ranked(settings: &LocalSettings, configs: &[ProxyConfig], tried: &[String]) -> Option<String> {
     let names: HashSet<&str> = configs.iter().map(|c| c.name.as_str()).collect();
     settings
         .profile_ranking
         .iter()
-        .find(|n| names.contains(n.as_str()) && !tried.contains(n))
+        .chain(configs.iter().map(|config| &config.name))
+        .find(|name| names.contains(name.as_str()) && !tried.contains(name))
         .cloned()
 }
 
@@ -288,6 +292,53 @@ pub async fn vpn_restart(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn vpn_select_profile(app: AppHandle, profile: String) -> Result<bool, String> {
+    static SELECTING_PROFILE: AtomicBool = AtomicBool::new(false);
+    if SELECTING_PROFILE.swap(true, Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let _selecting = ResetOnDrop(&SELECTING_PROFILE);
+    let state = app_state(&app);
+    let busy = || {
+        RECONNECTING.load(Ordering::SeqCst)
+            || PROFILE_CHECKING.load(Ordering::SeqCst)
+            || state.singbox_starting.load(Ordering::SeqCst)
+    };
+    if busy() {
+        return Err("Дождитесь окончания подключения или проверки профилей".into());
+    }
+    if state.settings.lock().unwrap().selected_config.as_deref() == Some(profile.as_str()) {
+        return Ok(true);
+    }
+    if state.running.load(Ordering::Relaxed) {
+        let dialog = app
+            .dialog()
+            .message(format!("VPN переподключится с профилем «{profile}»."))
+            .title("Сменить профиль VPN?")
+            .buttons(MessageDialogButtons::YesNo);
+        let confirmed = tauri::async_runtime::spawn_blocking(move || dialog.blocking_show())
+            .await
+            .map_err(|error| error.to_string())?;
+        if !confirmed {
+            return Ok(false);
+        }
+    }
+    if busy() {
+        return Err("Дождитесь окончания подключения или проверки профилей".into());
+    }
+    if !state.configs.lock().unwrap().iter().any(|config| config.name == profile) {
+        return Err("Профиль больше недоступен".into());
+    }
+    let auto_best = state.settings.lock().unwrap().auto_best_server;
+    if auto_best {
+        set_auto_best_internal(&state, false);
+    }
+    select_profile_internal(&state, &profile);
+    restart(&app).await?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub fn get_vpn_status(state: SharedState) -> VpnStatus {
     current_status(&state, None)
 }
@@ -389,7 +440,8 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
     emit_status(&app, Some(format!("{reason}. Переподключение…")));
     notify(&app, "Соединение потеряно", &format!("{reason}. Переподключаемся…"));
 
-    let mut tried: Vec<String> = state.settings.lock().unwrap().selected_config.iter().cloned().collect();
+    let original = state.settings.lock().unwrap().selected_config.clone();
+    let mut tried: Vec<String> = original.iter().cloned().collect();
     let mut last_err = reason.clone();
 
     for (attempt, delay) in RECONNECT_DELAYS_SECS.iter().enumerate() {
@@ -408,7 +460,8 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
         }
 
         let (settings, configs) = snapshot(&state);
-        if settings.auto_best_server && (switch_server || attempt >= 1) {
+        let selecting_replacement = settings.auto_best_server && (switch_server || attempt >= 1);
+        if selecting_replacement {
             let next = next_ranked(&settings, &configs, &tried).or_else(|| {
                 // все серверы из рейтинга уже пробовали — начинаем круг заново
                 tried.clear();
@@ -423,7 +476,10 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
 
         stop_core_if_alive(&app).await;
         info!("Автопереподключение: попытка {}/{}", attempt + 1, RECONNECT_DELAYS_SECS.len());
-        match singbox_start_platform(app.clone(), app.state()).await {
+        let selected = state.settings.lock().unwrap().selected_config.clone();
+        let replacement = selected.as_ref().filter(|name| selecting_replacement || Some(*name) != original.as_ref())
+            .and_then(|name| configs.iter().find(|config| &config.name == name));
+        match try_reconnect_profile(&app, replacement).await {
             Ok(()) => {
                 if !USER_WANTS_RUNNING.load(Ordering::SeqCst) {
                     stop_core_if_alive(&app).await;
@@ -439,6 +495,7 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
                 return;
             }
             Err(e) => {
+                stop_core_if_alive(&app).await;
                 warn!("Автопереподключение: попытка {} не удалась: {}", attempt + 1, first_line(&e));
                 last_err = e;
             }
@@ -451,6 +508,40 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
     error!("{}", msg);
     emit_status(&app, Some(msg.clone()));
     notify(&app, "VPN отключён", &msg);
+}
+
+async fn try_reconnect_profile(app: &AppHandle, replacement: Option<&ProxyConfig>) -> Result<(), String> {
+    let Some(profile) = replacement else {
+        return singbox_start_platform(app.clone(), app.state()).await;
+    };
+    let sni = speed_test::profile_sni(&profile.config).or_else(|| {
+        let state = app_state(app);
+        let configs = state.configs.lock().unwrap();
+        speed_test::sibling_snis(configs.iter().map(|config| (config.name.as_str(), speed_test::profile_sni(&config.config))))
+            .remove(&speed_test::server_key(&profile.name))
+    });
+    let endpoint = speed_test::resolve_profile_session_endpoint(
+        profile.speedtest_base_url.as_deref(), profile.subscription_url.as_deref(), sni.as_deref(),
+    )?;
+    let port = {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+        listener.local_addr().map_err(|error| error.to_string())?.port()
+    };
+    start_with_recovery_probe(app.clone(), app.state(), Some(port)).await?;
+    let speed = tauri::async_runtime::spawn_blocking(move || {
+        speed_test::recovery_download(port, &endpoint, || !USER_WANTS_RUNNING.load(Ordering::SeqCst))
+    }).await.map_err(|error| error.to_string()).and_then(|result| result);
+    // Убираем временный входящий порт и при успехе, и при отказе.
+    stop_core_if_alive(app).await;
+    let speed = speed?;
+    info!("Автопереподключение: скорость загрузки {speed:.2} Мбит/с");
+    if speed < 1.0 {
+        return Err(format!("Скорость загрузки {speed:.2} Мбит/с ниже 1 Мбит/с"));
+    }
+    if !USER_WANTS_RUNNING.load(Ordering::SeqCst) {
+        return Err("Переподключение отменено".into());
+    }
+    singbox_start_platform(app.clone(), app.state()).await
 }
 
 // ---------------------------------------------------------------------------
@@ -661,5 +752,8 @@ mod tests {
         let c = cfgs(&["A", "B", "C"]);
         assert_eq!(next_ranked(&s, &c, &["A".into()]), Some("B".into()));
         assert_eq!(next_ranked(&s, &c, &["A".into(), "B".into(), "C".into()]), None);
+        let c = cfgs(&["D", "B"]);
+        assert_eq!(next_ranked(&s, &c, &[]), Some("B".into()));
+        assert_eq!(next_ranked(&s, &c, &["B".into()]), Some("D".into()));
     }
 }

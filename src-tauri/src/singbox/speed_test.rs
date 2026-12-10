@@ -31,8 +31,9 @@ fn proxy_connect(
     host: &str,
     target_port: u16,
     deadline: Instant,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<TcpStream, String> {
-    if CANCELLED.load(Ordering::Relaxed) || Instant::now() >= deadline {
+    if cancelled() || Instant::now() >= deadline {
         return Err("Замер прерван".into());
     }
     let mut socket = TcpStream::connect_timeout(
@@ -96,8 +97,26 @@ pub fn iperf_session(
     reverse: bool,
     progress: impl Fn(f64),
 ) -> Result<f64, String> {
+    run_iperf(port, host, target_port, expires_at, reverse, (4, 4), || CANCELLED.load(Ordering::Relaxed), progress)
+}
+
+pub(crate) fn recovery_download(port: u16, url: &str, cancelled: impl Fn() -> bool) -> Result<f64, String> {
+    let (session, expires_at) = open_session_with_cancel(port, url, &cancelled)?;
+    run_iperf(port, &session.host, session.port, expires_at, true, (5, 1), cancelled, |_| {})
+}
+
+fn run_iperf(
+    port: u16,
+    host: &str,
+    target_port: u16,
+    expires_at: Instant,
+    reverse: bool,
+    (seconds, stream_count): (u64, usize),
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(f64),
+) -> Result<f64, String> {
     let deadline = expires_at.min(Instant::now() + Duration::from_secs(20));
-    let mut control = proxy_connect(port, host, target_port, deadline)?;
+    let mut control = proxy_connect(port, host, target_port, deadline, &cancelled)?;
     let mut cookie = [0u8; 37];
     // Cookie identifies streams within this control session; it is not an authentication secret.
     let seed = std::time::SystemTime::now()
@@ -109,7 +128,7 @@ pub fn iperf_session(
     }
     control.write_all(&cookie).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
-    let counters: Vec<_> = (0..4).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let counters: Vec<_> = (0..stream_count).map(|_| Arc::new(AtomicU64::new(0))).collect();
     let mut sockets = Vec::new();
     let mut workers = Vec::new();
     let mut elapsed = 0.0;
@@ -117,28 +136,28 @@ pub fn iperf_session(
     let mut server = Value::Null;
     let result = (|| {
         loop {
-            if CANCELLED.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            if cancelled() || Instant::now() >= deadline {
                 return Err("Замер прерван или истекло время ожидания".into());
             }
             let mut state = [0];
             control.read_exact(&mut state).map_err(|e| e.to_string())?;
             match state[0] as i8 {
                 9 => {
-                    let mut params = json!({"tcp":true,"omit":0,"time":4,"num":0,"blockcount":0,"parallel":4,"len":131072,"pacing_timer":1000,"client_version":"3.17.1"});
+                    let mut params = json!({"tcp":true,"omit":0,"time":seconds,"num":0,"blockcount":0,"parallel":stream_count,"len":131072,"pacing_timer":1000,"client_version":"3.17.1"});
                     if reverse {
                         params["reverse"] = json!(true);
                     }
                     write_json(&mut control, params)?;
                 }
                 10 => {
-                    for _ in 0..4 {
-                        let mut socket = proxy_connect(port, host, target_port, deadline)?;
+                    for _ in 0..stream_count {
+                        let mut socket = proxy_connect(port, host, target_port, deadline, &cancelled)?;
                         socket.write_all(&cookie).map_err(|e| e.to_string())?;
                         sockets.push(socket);
                     }
                 }
                 2 => {
-                    if sockets.len() != 4 {
+                    if sockets.len() != stream_count {
                         return Err("iperf3: нет потоков данных".into());
                     }
                     let started = Instant::now();
@@ -170,9 +189,9 @@ pub fn iperf_session(
                     }
                     let mut last = 0;
                     let mut tick = Instant::now();
-                    while started.elapsed() < Duration::from_secs(4) {
+                    while started.elapsed() < Duration::from_secs(seconds) {
                         std::thread::sleep(Duration::from_millis(250));
-                        if CANCELLED.load(Ordering::Relaxed) {
+                        if cancelled() {
                             return Err("Замер прерван".into());
                         }
                         if Instant::now() >= deadline {
@@ -265,7 +284,11 @@ impl IperfSession {
 }
 
 pub fn open_session(proxy_port: u16, url: &str) -> Result<(IperfSession, Instant), String> {
-    if CANCELLED.load(Ordering::Relaxed) {
+    open_session_with_cancel(proxy_port, url, &|| CANCELLED.load(Ordering::Relaxed))
+}
+
+fn open_session_with_cancel(proxy_port: u16, url: &str, cancelled: &impl Fn() -> bool) -> Result<(IperfSession, Instant), String> {
+    if cancelled() {
         return Err("Замер прерван".into());
     }
     let started = Instant::now();
@@ -290,7 +313,7 @@ pub fn open_session(proxy_port: u16, url: &str) -> Result<(IperfSession, Instant
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.parse::<u32>().ok());
     let body = response.text().map_err(|e| e.to_string())?;
-    if CANCELLED.load(Ordering::Relaxed) {
+    if cancelled() {
         return Err("Замер прерван".into());
     }
     if status.as_u16() != 200 {

@@ -27,7 +27,9 @@ use crate::singbox::profile_check::strip_ansi_escape_codes;
 use crate::singbox::routing::apply_direct_domains;
 use crate::singbox::routing::apply_direct_private_ips;
 use crate::singbox::routing::apply_direct_server_ips;
+use crate::singbox::routing::apply_recovery_probe;
 use crate::singbox::routing::health_check_tags;
+use crate::singbox::routing::{blocks_ipv6, preserve_ipv6_block};
 use crate::singbox::routing::apply_socks5_inbound;
 use crate::singbox::routing::apply_split_routing;
 #[cfg(target_os = "macos")]
@@ -319,6 +321,7 @@ pub(crate) fn write_singbox_config(
     app: &AppHandle,
     cfg: &Value,
     settings: &LocalSettings,
+    recovery_probe_port: Option<u16>,
 ) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -366,7 +369,14 @@ pub(crate) fn write_singbox_config(
         apply_direct_private_ips(&mut v);
         info!("Локальная сеть (частные диапазоны IP) направлена мимо VPN");
     }
+    if blocks_ipv6(cfg) {
+        preserve_ipv6_block(&mut v);
+    }
     let (proxy_tag, direct_tag) = health_check_tags(&v);
+    if let Some(port) = recovery_probe_port {
+        let proxy = proxy_tag.as_deref().ok_or("В профиле отсутствует прокси для проверки скорости")?;
+        apply_recovery_probe(&mut v, port, proxy)?;
+    }
     crate::vpn::set_health_tags(proxy_tag, direct_tag);
     ensure_clash_api(&mut v);
     if let Some(log_path) = prepare_singbox_log_file(app) {

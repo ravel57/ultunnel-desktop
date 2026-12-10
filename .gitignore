@@ -26,3 +26,4 @@ dist-ssr
 /src-tauri/bin/
 /src-tauri/macos/.deriveddata/
 /src-tauri/windows/
+/.ultasker.env
