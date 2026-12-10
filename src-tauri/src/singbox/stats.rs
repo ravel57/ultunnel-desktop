@@ -56,6 +56,8 @@ fn now_ms() -> u64 {
 pub(crate) struct DashboardStats {
     up_bps: i64,
     down_bps: i64,
+    upload_total: u64,
+    download_total: u64,
     active_connections: usize,
     memory_mb: u64,
     core_version: Option<String>,
@@ -68,8 +70,11 @@ pub(crate) struct TrafficResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ConnectionsResponse {
     connections: Option<Vec<serde_json::Value>>,
+    upload_total: Option<u64>,
+    download_total: Option<u64>,
 }
 
 /// Поддерживает одно долгоживущее соединение к `/traffic` вместо переоткрытия
@@ -241,6 +246,8 @@ pub async fn get_dashboard_stats(_app: AppHandle) -> Result<DashboardStats, Stri
     Ok(DashboardStats {
         up_bps: LAST_UP_BPS.load(Ordering::Relaxed),
         down_bps: LAST_DOWN_BPS.load(Ordering::Relaxed),
+        upload_total: connections.upload_total.unwrap_or_default(),
+        download_total: connections.download_total.unwrap_or_default(),
         active_connections: connections.connections.unwrap_or_default().len(),
         memory_mb,
         core_version: version,

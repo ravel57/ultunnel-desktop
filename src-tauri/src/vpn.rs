@@ -75,6 +75,7 @@ fn app_state(app: &AppHandle) -> Arc<AppState> {
 #[serde(rename_all = "camelCase")]
 pub struct VpnStatus {
     pub running: bool,
+    pub connected_since_ms: Option<u64>,
     pub reconnecting: bool,
     pub profile: Option<String>,
     /// Ошибка или пояснение (например, причина переподключения).
@@ -82,8 +83,10 @@ pub struct VpnStatus {
 }
 
 pub(crate) fn current_status(state: &AppState, message: Option<String>) -> VpnStatus {
+    let (running, connected_since_ms) = state.connection_state();
     VpnStatus {
-        running: state.running.load(Ordering::Relaxed),
+        running,
+        connected_since_ms,
         reconnecting: RECONNECTING.load(Ordering::SeqCst),
         profile: state.settings.lock().unwrap().selected_config.clone(),
         message,
@@ -617,7 +620,7 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
     {
         if crate::singbox::process::is_singbox_running_windows() {
             info!("sing-box уже запущен при старте приложения — считаем VPN включённым");
-            state.running.store(true, Ordering::Relaxed);
+            state.set_running(true);
             USER_WANTS_RUNNING.store(true, Ordering::SeqCst);
             if let Ok(dir) = app.path().app_data_dir() {
                 if let Ok(text) = std::fs::read_to_string(dir.join("singbox.json")) {

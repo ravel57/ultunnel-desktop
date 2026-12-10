@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::AppHandle;
 use tauri::State;
@@ -25,6 +27,7 @@ pub struct AppState {
     pub settings: Mutex<LocalSettings>,
     pub configs: Mutex<Vec<ProxyConfig>>,
     pub running: AtomicBool,
+    pub(crate) connected_since_ms: Mutex<Option<u64>>,
     pub singbox: Mutex<Option<CommandChild>>,
     pub log_guard: Mutex<Option<WorkerGuard>>,
     /// Размер sing-box.log на момент последнего запуска ядра: всё, что дописано
@@ -33,6 +36,28 @@ pub struct AppState {
     /// Защита от параллельного запуска sing-box: true, пока singbox_start_platform
     /// выполняется, чтобы повторный вызов (например двойной клик) не поднял второй процесс.
     pub singbox_starting: AtomicBool,
+}
+
+impl AppState {
+    pub(crate) fn set_running(&self, running: bool) {
+        let mut connected_since = self.connected_since_ms.lock().unwrap();
+        if running {
+            connected_since.get_or_insert_with(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64
+            });
+        } else {
+            *connected_since = None;
+        }
+        self.running.store(running, Ordering::Relaxed);
+    }
+
+    pub(crate) fn connection_state(&self) -> (bool, Option<u64>) {
+        let connected_since = self.connected_since_ms.lock().unwrap();
+        (self.running.load(Ordering::Relaxed), *connected_since)
+    }
 }
 
 pub(crate) type SharedState<'a> = State<'a, Arc<AppState>>;

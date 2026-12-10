@@ -277,7 +277,7 @@ pub(crate) fn spawn_singbox_watchdog(state: Arc<AppState>) {
                         "sing-box неожиданно завершил работу во время работы приложения",
                     );
                     error!("{}", msg);
-                    state.running.store(false, Ordering::Relaxed);
+                    state.set_running(false);
                     crate::vpn::on_core_crashed(msg);
                 } else {
                     let msg = describe_singbox_failure(

@@ -130,14 +130,14 @@ pub(crate) async fn stop_platform_for_profile_check(
     #[cfg(target_os = "macos")]
     {
         let r = singbox_stop_root(app).await;
-        state.running.store(false, Ordering::Relaxed);
+        state.set_running(false);
         return r;
     }
 
     #[cfg(target_os = "windows")]
     {
         let r = singbox_stop_admin(app);
-        state.running.store(false, Ordering::Relaxed);
+        state.set_running(false);
         return r;
     }
 
@@ -498,7 +498,7 @@ pub(crate) async fn start_singbox_for_check(
 ) -> Result<(), String> {
     let cfg_path_str = cfg_path.to_string_lossy().to_string();
     if let Err(e) = begin_singbox_run(&app, state, &cfg_path) {
-        state.running.store(false, Ordering::Relaxed);
+        state.set_running(false);
         error!("Проверка профилей: общий конфиг не прошёл sing-box check: {}", e);
         return Err(e);
     }
@@ -506,7 +506,7 @@ pub(crate) async fn start_singbox_for_check(
     #[cfg(target_os = "macos")]
     {
         if let Err(e) = singbox_start_root(cfg_path_str, Some(singbox_extra_args(&app))).await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             error!("Проверка профилей: запуск sing-box не удался: {}", e);
             return Err(describe_singbox_failure(
                 &app,
@@ -516,7 +516,7 @@ pub(crate) async fn start_singbox_for_check(
         }
 
         if !wait_for_clash_api(5000).await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             return Err(describe_singbox_failure(
                 &app,
                 state,
@@ -527,7 +527,7 @@ pub(crate) async fn start_singbox_for_check(
             ));
         }
 
-        state.running.store(true, Ordering::Relaxed);
+        state.set_running(true);
         return Ok(());
     }
 
@@ -553,7 +553,7 @@ pub(crate) async fn start_singbox_for_check(
         });
 
         if !wait_singbox_running_windows(15_000, &runas_finished).await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             return Err(describe_singbox_failure(
                 &app,
                 state,
@@ -562,7 +562,7 @@ pub(crate) async fn start_singbox_for_check(
         }
 
         if !wait_for_clash_api(5000).await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             return Err(describe_singbox_failure(
                 &app,
                 state,
@@ -573,7 +573,7 @@ pub(crate) async fn start_singbox_for_check(
             ));
         }
 
-        state.running.store(true, Ordering::Relaxed);
+        state.set_running(true);
         return Ok(());
     }
 
@@ -879,7 +879,7 @@ pub async fn check_profiles(
             crate::vpn::USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
         }
     } else {
-        state_arc.running.store(false, Ordering::Relaxed);
+        state_arc.set_running(false);
     }
     crate::vpn::emit_status(&app, restore_error.clone());
 

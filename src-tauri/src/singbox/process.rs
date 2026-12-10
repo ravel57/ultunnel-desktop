@@ -329,13 +329,13 @@ pub(crate) fn kill_singbox(state: &Arc<AppState>) {
     } else {
         info!("kill_singbox: управляемого процесса sing-box нет");
     }
-    state.running.store(false, Ordering::Relaxed);
+    state.set_running(false);
 }
 
 pub(crate) fn stop_singbox_before_exit(app: &tauri::AppHandle) {
     // Всегда помечаем как "не запущено" в состоянии
     if let Some(state) = app.try_state::<Arc<AppState>>() {
-        state.running.store(false, Ordering::Relaxed);
+        state.set_running(false);
     }
     // macOS: у вас stop идет через osascript (потребует прав)
     #[cfg(target_os = "macos")]
@@ -433,7 +433,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
     {
         if is_singbox_running_windows() {
             info!("Запуск VPN пропущен: sing-box уже запущен");
-            state.running.store(true, Ordering::Relaxed);
+            state.set_running(true);
             return Ok(());
         }
     }
@@ -472,7 +472,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
     })?;
     let cfg_path_str = cfg_path.to_string_lossy().to_string();
     if let Err(e) = begin_singbox_run(&app, &state_arc, &cfg_path) {
-        state.running.store(false, Ordering::Relaxed);
+        state.set_running(false);
         error!("Запуск VPN отменён: конфиг профиля {:?} не прошёл sing-box check: {}", selected, e);
         return Err(e);
     }
@@ -483,19 +483,19 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
         if let Err(e) = install_helper_if_needed() {
             warn!("Проверка оставшегося sing-box пропущена: helper недоступен: {}", e);
         } else if let Err(e) = stop_stale_singbox_macos().await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             return Err(e);
         }
 
         let r = singbox_start_root(cfg_path_str, Some(singbox_extra_args(&app))).await;
         if let Err(e) = r {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             error!("Запуск sing-box не удался: {}", e);
             return Err(describe_singbox_failure(&app, &state_arc, &format!("Не удалось запустить sing-box ({})", first_line(&e))));
         }
 
         if !wait_for_clash_api(5000).await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             return Err(describe_singbox_failure(
                 &app,
                 &state_arc,
@@ -503,7 +503,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             ));
         }
 
-        state.running.store(true, Ordering::Relaxed);
+        state.set_running(true);
         set_system_dns_to_tun(&cfg_path);
         info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
         return Ok(());
@@ -531,7 +531,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
 
         // 15 с на подтверждение UAC пользователем; при отказе UAC завершается сразу.
         if !wait_singbox_running_windows(15_000, &runas_finished).await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             return Err(describe_singbox_failure(
                 &app,
                 &state_arc,
@@ -540,7 +540,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
         }
 
         if !wait_for_clash_api(5000).await {
-            state.running.store(false, Ordering::Relaxed);
+            state.set_running(false);
             return Err(describe_singbox_failure(
                 &app,
                 &state_arc,
@@ -548,7 +548,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             ));
         }
 
-        state.running.store(true, Ordering::Relaxed);
+        state.set_running(true);
         info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
         return Ok(());
     }
@@ -558,7 +558,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
         let r = singbox_start(app.clone(), state.clone(), cfg_path_str).await;
         match &r {
             Ok(()) => {
-                state.running.store(true, Ordering::Relaxed);
+                state.set_running(true);
                 info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
             }
             Err(e) => {
@@ -585,7 +585,7 @@ pub async fn singbox_stop_platform(
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let r = singbox_stop(app, state.clone()).await;
 
-    state.running.store(false, Ordering::Relaxed);
+    state.set_running(false);
     match &r {
         Ok(()) => info!("VPN остановлен"),
         Err(e) => error!("Остановка VPN завершилась с ошибкой: {}", e),

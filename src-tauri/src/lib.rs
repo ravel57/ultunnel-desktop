@@ -119,6 +119,7 @@ pub fn run() {
                 settings: Mutex::new(settings),
                 configs: Mutex::new(configs),
                 running: AtomicBool::new(false),
+                connected_since_ms: Mutex::new(None),
                 singbox: Mutex::new(None),
                 log_guard: Mutex::new(log_guard),
                 singbox_log_offset: AtomicU64::new(0),

@@ -11,7 +11,20 @@
 				<span class="backIco">‹</span>
 				<span>Настройки</span>
 			</button>
-			<div class="title">{{ pageTitle }}</div>
+			<div class="titleRow">
+				<h1 class="title">{{ pageTitle }}</h1>
+				<details v-if="activeTab === 'control'" ref="dashboardMenu" class="dashboardMenu" @focusout="onDashboardMenuFocusOut">
+					<summary aria-label="Действия" title="Действия">
+						<svg viewBox="0 0 24 24" aria-hidden="true">
+							<circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/>
+						</svg>
+					</summary>
+					<div class="dashboardMenuItems">
+						<button type="button" :disabled="loadingConfigs || checkingProfiles" @click="closeDashboardMenu(); refreshConfigs()">Обновить конфиги</button>
+						<button type="button" @click="closeDashboardMenu(); openLogs()">Открыть логи</button>
+					</div>
+				</details>
+			</div>
 		</div>
 
 		<!-- CONTROL TAB -->
@@ -48,51 +61,32 @@
 				<span>{{ vpnMessage || 'Переподключение…' }}</span>
 			</div>
 
-			<div v-if="isRunning" class="card">
-				<div class="card-title">Статистика</div>
-
-				<div class="statsGrid">
-					<div class="statItem">
-						<div class="statLabel"><span class="seriesDot down"></span>Скачивание · Down</div>
-						<div class="statValue">{{ formatSpeed(dashboard.downBps) }}</div>
-					</div>
-
-					<div class="statItem">
-						<div class="statLabel"><span class="seriesDot up"></span>Отдача · Up</div>
-						<div class="statValue">{{ formatSpeed(dashboard.upBps) }}</div>
-					</div>
-
-				</div>
-			</div>
-
-			<div v-if="isRunning" class="card">
-				<div class="card-title">График трафика</div>
-				<TrafficChart :items="trafficHistory"/>
-			</div>
-
-			<div v-if="isRunning" class="card">
-				<div class="cardHead">
-					<svg class="cardHeadIco" viewBox="0 0 24 24" aria-hidden="true">
-						<path d="M4 7h11M4 7l3-3M4 7l3 3M20 17H9M20 17l-3-3M20 17l-3 3"/>
+			<div v-if="isRunning" class="statsGrid">
+				<section v-for="traffic in trafficCards" :key="traffic.direction" class="card trafficCard">
+					<h2 class="cardHeadTitle">
+						<svg class="cardHeadIco" viewBox="0 0 24 24" aria-hidden="true">
+							<path v-if="traffic.direction === 'up'" d="M12 17V3m-6 6 6-6 6 6M4 21h16"/>
+							<path v-else d="M12 3v14m-6-6 6 6 6-6M4 21h16"/>
+						</svg>
+						{{ traffic.label }}
+					</h2>
+					<div class="statValue">{{ formatSpeed(traffic.speed) }}</div>
+					<div class="statTotal">{{ formatBytes(traffic.total) }}</div>
+					<svg class="trafficSparkline" viewBox="0 0 300 48" preserveAspectRatio="none" aria-hidden="true">
+						<path :d="traffic.path" vector-effect="non-scaling-stroke"/>
 					</svg>
-					<span class="cardHeadTitle">Активные соединения</span>
-				</div>
-				<button class="profileSelect" @click="openConnections">
-					<span class="profileSelectText">
-						{{ dashboard.activeConnections }} {{ pluralConnections(dashboard.activeConnections) }}
-					</span>
-					<span class="menuChevron">›</span>
-				</button>
+				</section>
 			</div>
+			<p v-if="isRunning && statsError" class="muted trafficError" role="status">{{ statsError }}</p>
 
-			<div class="card">
-				<div class="cardHead">
+			<div class="card profileCard">
+				<h2 class="cardHeadTitle">
 					<svg class="cardHeadIco" viewBox="0 0 24 24" aria-hidden="true">
 						<path d="M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/>
 						<path d="M14 3v5h5M9.5 13h6M9.5 17h6"/>
 					</svg>
-					<span class="cardHeadTitle">Профили</span>
-				</div>
+					Профили
+				</h2>
 
 				<button class="profileSelect" @click="openProfileSheet" :disabled="loadingProfiles">
 					<span class="profileSelectText" :class="{ placeholder: !selectedProfile }">
@@ -102,6 +96,15 @@
 						<path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4"/>
 					</svg>
 				</button>
+
+				<div v-if="selectedProfileDetails" class="profileMeta selectedProfileMeta">
+					<span v-if="selectedProfileDetails.flag" class="metaFlag">{{ selectedProfileDetails.flag }}</span>
+					<span v-if="selectedProfileDetails.pingMs != null" class="metaPing">
+						<span class="pingDot" :class="pingClass(selectedProfileDetails.pingMs)"></span>
+						{{ selectedProfileDetails.pingMs }} мс
+					</span>
+					<span v-if="selectedProfileDetails.ip">{{ selectedProfileDetails.ip }}</span>
+				</div>
 
 				<div v-if="appOptions.autoBestServer && profiles.length" class="muted" style="margin-top:10px">
 					Автовыбор: при подключении выбирается лучший сервер по последней проверке,
@@ -159,6 +162,18 @@
 
 			<!-- Application -->
 			<template v-else-if="settingsSection === 'app'">
+				<div class="card">
+					<div class="card-title">Оформление</div>
+					<label class="setting-row">
+						<span class="setting-label">Тема</span>
+						<select class="select" v-model="appearance">
+							<option value="system">Системная</option>
+							<option value="light">Светлая</option>
+							<option value="dark">Тёмная</option>
+						</select>
+					</label>
+				</div>
+
 				<div class="card">
 					<div class="card-title">Запуск</div>
 
@@ -391,40 +406,77 @@
 				</div>
 			</template>
 		</div>
+	</div>
 
-		<!-- Floating Start/Stop button (like play button) -->
-		<button
-			class="fab"
-			:class="{ on: vpnActive }"
-			:disabled="vpnBusy || checkingProfiles"
-			@click="toggleRun"
-			:title="vpnActive ? 'Остановить' : 'Запустить'"
-		>
-			<span class="fabIcon" v-if="!vpnActive">▶</span>
-			<span class="fabIcon" v-else>■</span>
-		</button>
+	<footer class="appFooter">
+		<div v-if="activeTab === 'control'" class="dashboardControls">
+			<time v-if="isRunning && connectedSinceMs != null" class="vpnDuration" :datetime="'PT' + elapsedSeconds + 'S'" aria-label="Время подключения">
+				{{ connectionDuration }}
+			</time>
 
-		<!-- Bottom nav -->
-		<div class="bottom-nav">
 			<button
-				class="nav-btn"
-				:class="{ active: activeTab === 'control' }"
-				@click="activeTab = 'control'"
+				class="fab"
+				type="button"
+				:disabled="vpnBusy || checkingProfiles"
+				@click="toggleRun"
+				:aria-busy="!!vpnAction"
+				:aria-label="vpnButtonLabel"
+				:title="vpnButtonLabel"
 			>
-				<div class="nav-ico">▦</div>
-				<div class="nav-txt">Панель управления</div>
+				<span v-if="vpnAction" class="vpnSpinner" aria-hidden="true"></span>
+				<svg v-else class="fabIcon" viewBox="0 0 24 24" aria-hidden="true">
+					<rect v-if="vpnActive" x="5" y="5" width="14" height="14" rx="0.5"/>
+					<path v-else d="M6 4v16l14-8z"/>
+				</svg>
 			</button>
 
 			<button
-				class="nav-btn"
-				:class="{ active: activeTab === 'settings' }"
-				@click="openSettingsTab"
+				v-if="isRunning"
+				type="button"
+				class="connectionsButton"
+				:aria-label="'Активные соединения: ' + dashboard.activeConnections"
+				title="Активные соединения"
+				@click="openConnections"
 			>
-				<div class="nav-ico">⚙</div>
-				<div class="nav-txt">Настройки</div>
+				{{ dashboard.activeConnections }}
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path d="M6 16v-5a3 3 0 0 1 6 0v5a3 3 0 0 0 6 0V8M4 16h4v4H4zM16 4h4v4h-4zM17 4V2m2 2V2M5 20v2m2-2v2"/>
+				</svg>
 			</button>
 		</div>
-	</div>
+
+		<nav class="bottom-nav" aria-label="Основная навигация">
+			<button
+				class="nav-btn"
+				type="button"
+				:class="{ active: activeTab === 'control' }"
+				:aria-current="activeTab === 'control' ? 'page' : undefined"
+				@click="activeTab = 'control'"
+			>
+				<span class="nav-ico">
+					<svg viewBox="0 0 24 24" aria-hidden="true">
+						<path d="M3 3h8v8H3zm10 0h8v5h-8zM3 13h8v8H3zm10-3h8v11h-8z"/>
+					</svg>
+				</span>
+				<span class="nav-txt">Панель управления</span>
+			</button>
+
+			<button
+				class="nav-btn"
+				type="button"
+				:class="{ active: activeTab === 'settings' }"
+				:aria-current="activeTab === 'settings' ? 'page' : undefined"
+				@click="openSettingsTab"
+			>
+				<span class="nav-ico">
+					<svg viewBox="0 0 24 24" aria-hidden="true">
+						<path d="M19.43 12.98a8 8 0 0 0 0-1.96l2.11-1.65-2-3.46-2.49 1a7.7 7.7 0 0 0-1.69-.98L15 3h-6l-.36 2.93c-.6.24-1.17.57-1.69.98l-2.49-1-2 3.46 2.11 1.65a8 8 0 0 0 0 1.96l-2.11 1.65 2 3.46 2.49-1c.52.41 1.09.74 1.69.98L9 21h6l.36-2.93c.6-.24 1.17-.57 1.69-.98l2.49 1 2-3.46zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" fill-rule="evenodd"/>
+					</svg>
+				</span>
+				<span class="nav-txt">Настройки</span>
+			</button>
+		</nav>
+	</footer>
 
 	<!-- Apps Picker Modal -->
 	<div v-if="appsModalOpen" class="modalOverlay" @click.self="closeAppsPicker">
@@ -450,12 +502,6 @@
 			</div>
 
 			<div class="appsList">
-				<div v-if="configuredApps.length" class="configuredApps">
-					<div class="setting-label">Уже добавлены</div>
-					<div class="chips">
-						<span v-for="app in configuredApps" :key="app" class="chip">{{ app }}</span>
-					</div>
-				</div>
 				<div v-if="appsLoading" class="muted">Загрузка…</div>
 				<button
 					v-for="a in appsLoading ? [] : filteredRunningApps"
@@ -624,15 +670,33 @@
 
 <script lang="ts">
 import { rankProfiles, serverScore, loadMeasurements, mergeMeasurement as mergeStoredMeasurement } from './serverRating.js'
-import {defineComponent, h} from 'vue'
-import {invoke} from '@tauri-apps/api/core'
+import {defineComponent} from 'vue'
+import {invoke, isTauri} from '@tauri-apps/api/core'
+import {getCurrentWindow} from '@tauri-apps/api/window'
 import {listen, type UnlistenFn} from '@tauri-apps/api/event'
+
+type Appearance = 'system' | 'light' | 'dark'
+const appearanceKey = 'appearance'
+const systemAppearance = window.matchMedia('(prefers-color-scheme: dark)')
+
+function readAppearance(): Appearance {
+	try {
+		const saved = localStorage.getItem(appearanceKey)
+		if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
+	} catch { /* Storage may be unavailable. */ }
+	return 'dark'
+}
+
+const vpnActionLabels = {
+	starting: 'Запуск VPN…',
+	stopping: 'Остановка VPN…',
+	restarting: 'Перезапуск VPN…',
+}
 
 type SplitListKey = "bypassApps" | "proxyApps" | "bypassDomains" | "proxyDomains";
 type InputKey = "newBypassApp" | "newProxyApp" | "newBypassDomain" | "newProxyDomain";
 
 type TrafficPoint = {
-	time: string
 	up: number
 	down: number
 }
@@ -640,6 +704,8 @@ type TrafficPoint = {
 type DashboardStats = {
 	upBps: number
 	downBps: number
+	uploadTotal?: number
+	downloadTotal?: number
 	activeConnections?: number
 	coreVersion?: string | null
 }
@@ -657,6 +723,7 @@ type AppOptions = {
 
 type VpnStatus = {
 	running: boolean
+	connectedSinceMs?: number | null
 	reconnecting: boolean
 	profile?: string | null
 	message?: string | null
@@ -832,103 +899,29 @@ function defaultSplit(): SplitRoutingSettings {
 	}
 }
 
-const TrafficChart = defineComponent({
-	name: 'TrafficChart',
-	props: {
-		items: {
-			type: Array as () => TrafficPoint[],
-			required: true,
-		},
-	},
-	methods: {
-		buildPath(values: number[], width: number, height: number, maxValue: number): string {
-			if (!values.length) return ''
+const trafficHistoryLimit = 30
 
-			const safeMax = Math.max(maxValue, 1)
-			const stepX = values.length > 1 ? width / (values.length - 1) : width
+function trafficPath(values: number[]): string {
+	const width = 300
+	const baseline = 44
+	if (!values.length) return `M0 ${baseline}H${width}`
 
-			return values
-				.map((value, index) => {
-					const x = index * stepX
-					const y = height - (value / safeMax) * height
-					return `${index === 0 ? 'M' : 'L'} ${x.toFixed(2)} ${y.toFixed(2)}`
-				})
-				.join(' ')
-		},
-	},
-	render() {
-		const items = this.items || []
-		const width = 640
-		const height = 220
-
-		if (!items.length) {
-			return h('div', {class: 'chartEmpty'}, 'Нет данных')
-		}
-
-		const upValues = items.map(x => Number(x.up || 0))
-		const downValues = items.map(x => Number(x.down || 0))
-		const maxValue = Math.max(1, ...upValues, ...downValues)
-
-		const upPath = this.buildPath(upValues, width, height, maxValue)
-		const downPath = this.buildPath(downValues, width, height, maxValue)
-
-		const grid = [0.25, 0.5, 0.75].map(ratio =>
-			h('line', {
-				x1: 0,
-				y1: height * ratio,
-				x2: width,
-				y2: height * ratio,
-				stroke: 'rgba(255,255,255,0.10)',
-				'stroke-width': 1,
-			})
-		)
-
-		return h('div', {class: 'chartWrap'}, [
-			h('svg', {
-				viewBox: `0 0 ${width} ${height}`,
-				class: 'trafficSvg',
-				preserveAspectRatio: 'none',
-			}, [
-				...grid,
-				h('path', {
-					d: downPath,
-					fill: 'none',
-					style: {stroke: 'var(--chart-down)'},
-					'stroke-width': 3,
-					'stroke-linejoin': 'round',
-					'stroke-linecap': 'round',
-				}),
-				h('path', {
-					d: upPath,
-					fill: 'none',
-					style: {stroke: 'var(--chart-up)'},
-					'stroke-width': 3,
-					'stroke-linejoin': 'round',
-					'stroke-linecap': 'round',
-				}),
-			]),
-			h('div', {class: 'chartLegend'}, [
-				h('div', {class: 'legendItem'}, [
-					h('span', {class: 'legendSwatch down'}),
-					h('span', null, '↓ Down'),
-				]),
-				h('div', {class: 'legendItem'}, [
-					h('span', {class: 'legendSwatch up'}),
-					h('span', null, '↑ Up'),
-				]),
-			]),
-		])
-	},
-})
+	const scale = Math.max(1, ...values)
+	const step = width / (trafficHistoryLimit - 1)
+	const offset = trafficHistoryLimit - values.length
+	const points = values.map((value, index) => {
+		const x = step * (offset + index)
+		const y = baseline - 40 * value / scale
+		return `${x.toFixed(2)} ${y.toFixed(2)}`
+	}).join('L')
+	return offset ? `M0 ${baseline}H${(step * offset).toFixed(2)}L${points}` : `M${points}`
+}
 
 export default defineComponent({
 	name: 'App',
 
-	components: {
-		TrafficChart,
-	},
-
 	data: () => ({
+		appearance: readAppearance(),
 		activeTab: 'control' as 'control' | 'settings',
 		settingsSection: null as SettingsSectionId | null,
 		settingsSections: SETTINGS_SECTIONS,
@@ -962,10 +955,13 @@ export default defineComponent({
 		// true, пока выполняется singbox_start_platform/singbox_stop_platform —
 		// блокирует повторный клик, который иначе запускал бы второй процесс sing-box.
 		vpnBusy: false,
+		vpnAction: null as keyof typeof vpnActionLabels | null,
 
 		dashboard: {
 			upBps: 0,
 			downBps: 0,
+			uploadTotal: 0,
+			downloadTotal: 0,
 			activeConnections: 0,
 			coreVersion: '—',
 		} as Required<DashboardStats>,
@@ -973,6 +969,9 @@ export default defineComponent({
 		trafficHistory: [] as TrafficPoint[],
 		statsTimer: null as number | null,
 		statsLoading: false,
+		statsError: '',
+		connectedSinceMs: null as number | null,
+		vpnClock: Date.now(),
 
 		profiles: [] as string[],
 		selectedProfile: '' as string,
@@ -1045,6 +1044,7 @@ export default defineComponent({
 	mounted() {
 		// не в created(): там цепочка await, и упавшая загрузка не дала бы повесить обработчик
 		window.addEventListener('keydown', this.onGlobalKeydown)
+		systemAppearance.addEventListener('change', this.applyAppearance)
 	},
 
 	beforeUnmount() {
@@ -1052,6 +1052,7 @@ export default defineComponent({
 		this.stopConnectionsPolling()
 		this.appUnlisteners.forEach(unlisten => unlisten())
 		window.removeEventListener('keydown', this.onGlobalKeydown)
+		systemAppearance.removeEventListener('change', this.applyAppearance)
         this.measurementUnlisteners.forEach(unlisten => unlisten())
 		if (this.profileCheckUnlisten) {
 			this.profileCheckUnlisten()
@@ -1060,6 +1061,12 @@ export default defineComponent({
 	},
 
 	methods: {
+		applyAppearance() {
+			document.documentElement.dataset.appearance = this.appearance === 'system'
+				? (systemAppearance.matches ? 'dark' : 'light')
+				: this.appearance
+		},
+
 		openProfileSheet() {
 			this.profileSheetOpen = true
 		},
@@ -1084,11 +1091,25 @@ export default defineComponent({
 			}
 		},
 
+		closeDashboardMenu() {
+			const menu = this.$refs.dashboardMenu as HTMLDetailsElement | undefined
+			if (menu?.open) {
+				menu.open = false
+				menu.querySelector('summary')?.focus()
+			}
+		},
+
+		onDashboardMenuFocusOut(event: FocusEvent) {
+			const menu = event.currentTarget as HTMLDetailsElement
+			if (!menu.contains(event.relatedTarget as Node | null)) menu.open = false
+		},
+
 		onGlobalKeydown(e: KeyboardEvent) {
 			if (e.key !== 'Escape') return
 			if (this.connectionsOpen) this.closeConnections()
 			else if (this.appsModalOpen) this.closeAppsPicker()
 			else if (this.profileSheetOpen) this.closeProfileSheet()
+			else this.closeDashboardMenu()
 		},
 
 		pingClass(ms: number): string {
@@ -1239,26 +1260,28 @@ export default defineComponent({
 			try {
 				this.errorText = ''
 				if (this.vpnActive) {
+					this.vpnAction = 'stopping'
 					await invoke('vpn_disconnect')
 					this.isRunning = false
 					this.vpnReconnecting = false
-					this.trafficHistory = []
-					await this.loadDashboardStats()
+					this.connectedSinceMs = null
+					this.resetDashboardTraffic()
 					return
 				}
 				if (!this.selectedProfile && !(this.appOptions.autoBestServer && this.profiles.length)) {
 					this.errorText = 'Выберите профиль'
 					return
 				}
+				this.vpnAction = 'starting'
 				const profile = await invoke<string>('vpn_connect')
 				if (profile) this.selectedProfile = profile
 				this.isRunning = true
-				this.trafficHistory = []
-				await this.loadDashboardStats()
+				void this.loadDashboardStats()
 			} catch (e: any) {
 				this.errorText = String(e)
 				this.isRunning = await invoke<boolean>('get_state').catch(() => false)
 			} finally {
+				this.vpnAction = null
 				this.vpnBusy = false
 			}
 		},
@@ -1342,7 +1365,7 @@ export default defineComponent({
 
 				const wasRunning = this.isRunning
 				this.isRunning = false
-				this.trafficHistory = []
+				this.resetDashboardTraffic()
 
 				const results = await invoke<ProfileCheckResult[]>('check_profiles', {full})
 				if (Array.isArray(results)) {
@@ -1386,12 +1409,14 @@ export default defineComponent({
 			if (!this.isRunning || this.vpnBusy) return
 			this.vpnBusy = true
 			try {
+				this.vpnAction = 'restarting'
 				await invoke("vpn_restart")
 				this.isRunning = true
 			} catch (e: any) {
 				this.errorText = String(e)
 				this.isRunning = await invoke<boolean>('get_state').catch(() => false)
 			} finally {
+				this.vpnAction = null
 				this.vpnBusy = false
 			}
 		},
@@ -1592,33 +1617,40 @@ export default defineComponent({
 			}
 		},
 
+		resetDashboardTraffic() {
+			this.trafficHistory = []
+			this.dashboard.upBps = 0
+			this.dashboard.downBps = 0
+			this.dashboard.uploadTotal = 0
+			this.dashboard.downloadTotal = 0
+			this.dashboard.activeConnections = 0
+			this.statsError = ''
+		},
+
 		async loadDashboardStats() {
-			if (this.statsLoading) return
+			if (!this.isRunning || this.statsLoading) return
+			const history = this.trafficHistory
 			this.statsLoading = true
 			try {
 				const stats = await invoke<DashboardStats>('get_dashboard_stats')
+				if (!this.isRunning || history !== this.trafficHistory) return
 
-				this.dashboard.upBps = Number(stats?.upBps || 0)
-				this.dashboard.downBps = Number(stats?.downBps || 0)
-				this.dashboard.activeConnections = Number(stats?.activeConnections || 0)
+				this.dashboard.upBps = Math.max(0, Number(stats?.upBps) || 0)
+				this.dashboard.downBps = Math.max(0, Number(stats?.downBps) || 0)
+				this.dashboard.uploadTotal = Number(stats?.uploadTotal) || 0
+				this.dashboard.downloadTotal = Number(stats?.downloadTotal) || 0
+				this.dashboard.activeConnections = Number(stats?.activeConnections) || 0
 				this.dashboard.coreVersion = stats?.coreVersion || '—'
+				this.statsError = ''
 
-				const now = new Date().toLocaleTimeString()
-
-				this.trafficHistory.push({
-					time: now,
-					up: this.dashboard.upBps,
-					down: this.dashboard.downBps,
-				})
-
-				if (this.trafficHistory.length > 30) {
-					this.trafficHistory.shift()
+				history.push({up: this.dashboard.upBps, down: this.dashboard.downBps})
+				if (history.length > trafficHistoryLimit) history.shift()
+			} catch (error) {
+				if (this.isRunning && history === this.trafficHistory) {
+					this.dashboard.upBps = 0
+					this.dashboard.downBps = 0
+					this.statsError = 'Статистика недоступна: ' + String(error)
 				}
-			} catch (e: any) {
-				this.errorText = 'Статистика недоступна: ' + String(e)
-				this.dashboard.upBps = 0
-				this.dashboard.downBps = 0
-				this.dashboard.coreVersion = '—'
 			} finally {
 				this.statsLoading = false
 			}
@@ -1629,7 +1661,8 @@ export default defineComponent({
 			void this.loadDashboardStats()
 
 			this.statsTimer = window.setInterval(() => {
-				if (this.activeTab === 'control' && this.isRunning) {
+				if (this.isRunning) {
+					this.vpnClock = Date.now()
 					void this.loadDashboardStats()
 				}
 			}, 1000)
@@ -1642,19 +1675,24 @@ export default defineComponent({
 			}
 		},
 
+		applyVpnStatus(status: VpnStatus) {
+			const now = Date.now()
+			const started = status.running ? status.connectedSinceMs ?? this.connectedSinceMs ?? now : null
+			if (this.isRunning !== status.running || this.connectedSinceMs !== started) this.resetDashboardTraffic()
+			this.isRunning = status.running
+			this.connectedSinceMs = started
+			this.vpnClock = now
+			this.vpnReconnecting = status.reconnecting
+			this.vpnMessage = status.reconnecting ? status.message || '' : ''
+			if (status.profile) this.selectedProfile = status.profile
+			if (!status.running && !status.reconnecting && status.message && !this.vpnBusy) {
+				this.errorText = status.message
+			}
+		},
+
 		async registerVpnEvents() {
 			this.appUnlisteners.push(await listen<VpnStatus>('vpn-status', event => {
-				const st = event.payload
-				if (!st) return
-				const wasRunning = this.isRunning
-				this.isRunning = !!st.running
-				this.vpnReconnecting = !!st.reconnecting
-				this.vpnMessage = st.reconnecting ? (st.message || '') : ''
-				if (st.profile) this.selectedProfile = st.profile
-				if (st.running && !wasRunning) this.trafficHistory = []
-				if (!st.running && !st.reconnecting && st.message && !this.vpnBusy) {
-					this.errorText = st.message
-				}
+				if (event.payload) this.applyVpnStatus(event.payload)
 			}))
 			this.appUnlisteners.push(await listen<string>('profile-selected', event => {
 				if (event.payload) this.selectedProfile = event.payload
@@ -1675,7 +1713,7 @@ export default defineComponent({
 				const opts = await invoke<AppOptions>('get_app_options')
 				this.appOptions = {...defaultAppOptions(), ...opts}
 				const st = await invoke<VpnStatus>('get_vpn_status')
-				this.vpnReconnecting = !!st?.reconnecting
+				if (st) this.applyVpnStatus(st)
 			} catch (e: any) {
 				console.warn('Настройки приложения недоступны:', e)
 			}
@@ -1707,13 +1745,6 @@ export default defineComponent({
 			invoke('set_profile_ranking', {names: scored}).catch(e => console.warn('Рейтинг серверов не сохранён:', e))
 		},
 
-		pluralConnections(n: number): string {
-			const m10 = n % 10, m100 = n % 100
-			if (m10 === 1 && m100 !== 11) return 'соединение'
-			if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'соединения'
-			return 'соединений'
-		},
-
 		formatBytes(bytes: number): string {
 			if (bytes >= 1024 * 1024 * 1024) return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
 			if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
@@ -1721,12 +1752,12 @@ export default defineComponent({
 			return bytes + ' B'
 		},
 
-		async openConnections() {
+		openConnections() {
 			this.connectionsOpen = true
 			this.connectionsLoaded = false
 			this.connectionsSearch = ''
-			await this.loadConnections()
 			this.stopConnectionsPolling()
+			void this.loadConnections()
 			this.connectionsTimer = window.setInterval(() => void this.loadConnections(), 2000)
 		},
 
@@ -1834,12 +1865,24 @@ export default defineComponent({
 			if (bytes >= 1024) {
 				return (bytes / 1024).toFixed(1) + ' KB/s'
 			}
-			return bytes + ' B/s'
+			return bytes === 0 ? '0 kB/s' : bytes + ' B/s'
 		},
 
 	},
 
 	watch: {
+		appearance: {
+			immediate: true,
+			handler(value: Appearance) {
+				this.applyAppearance()
+				if (isTauri()) {
+					void getCurrentWindow().setTheme(value === 'system' ? null : value).catch(error => {
+						console.warn('Не удалось применить тему окна:', error)
+					})
+				}
+				try { localStorage.setItem(appearanceKey, value) } catch { /* Storage may be unavailable. */ }
+			},
+		},
 		rankedProfiles() {
 			this.pushProfileRanking()
 		},
@@ -1872,6 +1915,49 @@ export default defineComponent({
 				return `Установлена последняя версия · проверено ${new Date(u.lastCheckedAt * 1000).toLocaleString()}`
 			}
 			return 'Обновления проверяются автоматически раз в 6 часов'
+		},
+
+		trafficCards() {
+			return [
+				{
+					direction: 'up',
+					label: 'Отправка',
+					speed: this.dashboard.upBps,
+					total: this.dashboard.uploadTotal,
+					path: trafficPath(this.trafficHistory.map(point => point.up)),
+				},
+				{
+					direction: 'down',
+					label: 'Получение',
+					speed: this.dashboard.downBps,
+					total: this.dashboard.downloadTotal,
+					path: trafficPath(this.trafficHistory.map(point => point.down)),
+				},
+			]
+		},
+
+		selectedProfileDetails() {
+			const result = this.getProfileCheckResult(this.selectedProfile)
+			if (!result.ok) return null
+			const flag = countryFlag(result.country)
+			if (!flag && result.pingMs == null && !result.ip) return null
+			return {flag, pingMs: result.pingMs, ip: result.ip}
+		},
+
+		elapsedSeconds(): number {
+			return this.connectedSinceMs == null ? 0 : Math.max(0, Math.floor((this.vpnClock - this.connectedSinceMs) / 1000))
+		},
+
+		connectionDuration(): string {
+			const hours = Math.floor(this.elapsedSeconds / 3600)
+			const minutes = Math.floor(this.elapsedSeconds / 60) % 60
+			const seconds = String(this.elapsedSeconds % 60).padStart(2, '0')
+			return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${seconds}` : `${minutes}:${seconds}`
+		},
+
+		vpnButtonLabel(): string {
+			if (this.vpnAction) return vpnActionLabels[this.vpnAction]
+			return this.vpnActive ? 'Остановить VPN' : 'Запустить VPN'
 		},
 
 		vpnActive(): boolean {
@@ -1948,65 +2034,108 @@ export default defineComponent({
 </script>
 
 <style scoped>
-:root {
-	color-scheme: dark;
-}
-
-* {
-	box-sizing: border-box;
-}
-
-/* Палитра как в мобильном клиенте: нейтральный тёмный фон, светло-голубой акцент */
-.app,
-.sheetOverlay,
-.modalOverlay {
-	--bg: #111216;
-	--surface-1: #1b1c21;
-	--surface-2: #25272e;
-	--surface-3: #2d3038;
-	--surface-sheet: #16171b;
-	--text: #e4e5ea;
-	--text-dim: #a9acb6;
-	--text-faint: #7a7e89;
-	--accent: #a8c4ff;
-	--accent-soft: rgba(168, 196, 255, 0.12);
-	--good: #7fd4a0;
-	/* цвета серий графика трафика: линии, легенда и плитки статистики */
-	--chart-down: #60a5fa;
-	--chart-up: #c084fc;
-}
 
 .app {
-	margin: 0;
-	/* без верхнего отступа: иначе липкий хэдер прилипает ниже края окна и в зазор видно контент */
-	padding: 0 16px 110px;
-	height: 100vh;
+	flex: 1;
+	min-height: 0;
 	overflow-y: auto;
-	overflow-x: hidden;
 	background: var(--bg);
 	color: var(--text);
-	font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
 }
 
-/* Top */
+.topbar,
+.page,
+.dashboardControls {
+	width: min(calc(100% - var(--page-gutter) * 2), 1040px);
+	margin-inline: auto;
+}
+
 .topbar {
 	position: sticky;
 	top: 0;
 	z-index: 20;
-	/* растягиваем фон хэдера на горизонтальные отступы .app */
-	margin: 0 -16px;
-	/* по горизонтали выравниваем по колонке .page (max-width 760px) */
-	padding: 20px max(16px, calc((100% - 760px) / 2 + 16px)) 14px;
-	background: rgba(17, 18, 22, 0.94);
-	backdrop-filter: blur(10px);
+	padding: 17px 0 13px;
+	background: var(--bg);
+}
+
+.titleRow {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
 }
 
 .title {
-	font-size: 28px;
-	font-weight: 600;
-	line-height: 1.1;
-	letter-spacing: -0.01em;
+	margin: 0;
+	font-size: clamp(22px, 3.4vw, 29px);
+	font-weight: 650;
+	line-height: 1.15;
+	letter-spacing: -0.02em;
+}
+
+.dashboardMenu {
+	position: relative;
+	flex-shrink: 0;
+	color: var(--text-dim);
+}
+
+.dashboardMenu summary {
+	display: grid;
+	place-items: center;
+	width: 34px;
+	height: 34px;
+	border-radius: 10px;
+	cursor: pointer;
+	list-style: none;
+}
+
+.dashboardMenu summary::-webkit-details-marker {
+	display: none;
+}
+
+.dashboardMenu summary:hover {
+	background: var(--hover);
+}
+
+.dashboardMenu summary svg {
+	width: 23px;
+	height: 23px;
+	fill: currentColor;
+}
+
+.dashboardMenuItems {
+	position: absolute;
+	top: calc(100% + 6px);
+	right: 0;
+	width: max-content;
+	max-width: calc(100vw - 32px);
+	padding: 5px;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface-sheet);
+	box-shadow: 0 8px 22px var(--shadow);
+}
+
+.dashboardMenuItems button {
+	display: block;
+	width: 100%;
+	padding: 10px 12px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
 	color: var(--text);
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+.dashboardMenuItems button:hover:enabled {
+	background: var(--hover);
+}
+
+.dashboardMenuItems button:disabled {
+	opacity: 0.55;
+	cursor: default;
 }
 
 .backBtn {
@@ -2026,7 +2155,7 @@ export default defineComponent({
 }
 
 .backBtn:hover {
-	background: rgba(79, 140, 255, 0.10);
+	background: rgba(var(--accent-rgb), 0.10);
 }
 
 .backIco {
@@ -2055,11 +2184,11 @@ export default defineComponent({
 }
 
 .menuRow + .menuRow {
-	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	box-shadow: inset 0 1px 0 var(--divider);
 }
 
 .menuRow:hover {
-	background: rgba(255, 255, 255, 0.05);
+	background: var(--hover);
 }
 
 .menuIco {
@@ -2086,12 +2215,12 @@ export default defineComponent({
 .menuTitle {
 	font-size: 16px;
 	font-weight: 700;
-	color: #ffffff;
+	color: var(--text);
 }
 
 .menuSub {
 	font-size: 13px;
-	color: rgba(226, 232, 240, 0.62);
+	color: var(--text-dim);
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
@@ -2101,22 +2230,20 @@ export default defineComponent({
 	flex: 0 0 auto;
 	font-size: 24px;
 	line-height: 1;
-	color: rgba(226, 232, 240, 0.4);
+	color: var(--text-faint);
 }
 
 .page {
 	display: flex;
 	flex-direction: column;
-	gap: 18px;
-	width: 100%;
-	max-width: 760px;
-	margin: 0 auto;
+	gap: 12px;
+	padding-bottom: 12px;
 }
 
 .card {
 	background: var(--surface-1);
-	border-radius: 24px;
-	padding: 20px;
+	border-radius: 12px;
+	padding: 18px;
 }
 
 .card-title {
@@ -2143,20 +2270,20 @@ export default defineComponent({
 .row-text {
 	font-size: 16px;
 	line-height: 1.4;
-	color: #edf1f7;
+	color: var(--text);
 }
 
 .radio {
 	width: 18px;
 	height: 18px;
-	accent-color: #8b5cf6;
+	accent-color: var(--accent);
 	flex: 0 0 auto;
 }
 
 input[type="checkbox"] {
 	width: 18px;
 	height: 18px;
-	accent-color: #4f8cff;
+	accent-color: var(--accent);
 	flex: 0 0 auto;
 }
 
@@ -2165,23 +2292,23 @@ input[type="checkbox"] {
 	min-height: 50px;
 	outline: none;
 	background: var(--surface-2);
-	color: #f8fafc;
+	color: var(--text);
 	padding: 13px 15px;
 	border-radius: 14px;
-	border: 1px solid rgba(255, 255, 255, 0.10);
+	border: 1px solid var(--border);
 	font-size: 16px;
 	line-height: 1.4;
 	transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
 }
 
 .input::placeholder {
-	color: rgba(226, 232, 240, 0.45);
+	color: var(--text-faint);
 }
 
 .input:focus {
-	border-color: rgba(96, 165, 250, 0.55);
-	box-shadow: 0 0 0 4px rgba(96, 165, 250, 0.12);
-	background: #23293a;
+	border-color: rgba(var(--accent-rgb), 0.55);
+	box-shadow: 0 0 0 4px rgba(var(--accent-rgb), 0.12);
+	background: var(--surface-1);
 }
 
 .actions {
@@ -2193,7 +2320,7 @@ input[type="checkbox"] {
 
 .btn {
 	background: var(--accent);
-	color: #10213f;
+	color: var(--on-accent);
 	border: none;
 	border-radius: 999px;
 	padding: 12px 16px;
@@ -2244,16 +2371,15 @@ input[type="checkbox"] {
 .setting-label {
 	font-size: 15px;
 	line-height: 1.4;
-	color: #e8edf5;
+	color: var(--text);
 }
 
 .select {
 	background: var(--surface-2);
-	color: #f8fafc;
-	border: 1px solid rgba(255, 255, 255, 0.10);
+	color: var(--text);
+	border: 1px solid var(--border);
 	border-radius: 12px;
 	padding: 10px 12px;
-	outline: none;
 	min-width: 140px;
 	font-size: 15px;
 }
@@ -2265,17 +2391,17 @@ input[type="checkbox"] {
 }
 
 .k {
-	color: rgba(226, 232, 240, 0.68);
+	color: var(--text-dim);
 	font-size: 14px;
 }
 
 .v {
-	color: #f8fafc;
+	color: var(--text);
 	font-size: 14px;
 }
 
 .muted {
-	color: rgba(226, 232, 240, 0.72);
+	color: var(--text-dim);
 	font-size: 14px;
 	line-height: 1.45;
 }
@@ -2286,7 +2412,7 @@ input[type="checkbox"] {
 	border-radius: 14px;
 	background: rgba(239, 68, 68, 0.14);
 	border: 1px solid rgba(239, 68, 68, 0.34);
-	color: #fecaca;
+	color: var(--error-text);
 	font-size: 14px;
 	line-height: 1.45;
 }
@@ -2301,7 +2427,7 @@ input[type="checkbox"] {
 .smallTitle {
 	font-size: 15px;
 	font-weight: 700;
-	color: #f4f7fb;
+	color: var(--text);
 }
 
 .chips {
@@ -2316,9 +2442,9 @@ input[type="checkbox"] {
 	gap: 8px;
 	padding: 9px 12px;
 	border-radius: 999px;
-	background: rgba(79, 140, 255, 0.12);
-	border: 1px solid rgba(79, 140, 255, 0.25);
-	color: #eaf2ff;
+	background: rgba(var(--accent-rgb), 0.12);
+	border: 1px solid rgba(var(--accent-rgb), 0.25);
+	color: var(--text);
 	font-size: 14px;
 	line-height: 1.3;
 	max-width: 100%;
@@ -2328,7 +2454,7 @@ input[type="checkbox"] {
 .chipX {
 	border: none;
 	background: transparent;
-	color: #ffffff;
+	color: var(--text);
 	cursor: pointer;
 	font-size: 16px;
 	line-height: 1;
@@ -2337,7 +2463,7 @@ input[type="checkbox"] {
 
 .sep {
 	height: 1px;
-	background: rgba(255, 255, 255, 0.08);
+	background: var(--divider);
 	margin-top: 6px;
 }
 
@@ -2347,7 +2473,7 @@ input[type="checkbox"] {
 	padding: 14px;
 	border-radius: 16px;
 	background: var(--surface-2);
-	border: 1px solid rgba(96, 165, 250, 0.24);
+	border: 1px solid rgba(var(--accent-rgb), 0.24);
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
@@ -2356,26 +2482,26 @@ input[type="checkbox"] {
 .currentProfile {
 	font-size: 17px;
 	font-weight: 800;
-	color: #ffffff;
+	color: var(--text);
 	word-break: break-word;
 }
 
 .progressText {
 	font-size: 13px;
-	color: rgba(226, 232, 240, 0.72);
+	color: var(--text-dim);
 }
 
 .progressBar {
 	height: 9px;
 	border-radius: 999px;
-	background: rgba(255, 255, 255, 0.08);
+	background: var(--divider);
 	overflow: hidden;
 }
 
 .progressFill {
 	height: 100%;
 	border-radius: inherit;
-	background: linear-gradient(90deg, #60a5fa 0%, #8b5cf6 100%);
+	background: var(--accent);
 	transition: width 0.2s ease;
 }
 
@@ -2394,7 +2520,7 @@ input[type="checkbox"] {
 	padding: 12px 14px;
 	border-radius: 14px;
 	background: var(--surface-2);
-	border: 1px solid rgba(255, 255, 255, 0.10);
+	border: 1px solid var(--border);
 }
 
 .checkRow.ok {
@@ -2408,18 +2534,18 @@ input[type="checkbox"] {
 }
 
 .checkRow.checking {
-	border-color: rgba(96, 165, 250, 0.36);
-	background: rgba(96, 165, 250, 0.12);
+	border-color: rgba(var(--accent-rgb), 0.36);
+	background: rgba(var(--accent-rgb), 0.12);
 }
 
 .checkRow.pending {
-	border-color: rgba(255, 255, 255, 0.10);
-	background: rgba(255, 255, 255, 0.04);
+	border-color: var(--border);
+	background: var(--hover);
 }
 
 .checkName {
 	font-weight: 800;
-	color: #ffffff;
+	color: var(--text);
 	word-break: break-word;
 	display: flex;
 	align-items: center;
@@ -2433,43 +2559,41 @@ input[type="checkbox"] {
 	justify-content: center;
 	padding: 4px 8px;
 	border-radius: 999px;
-	background: rgba(255, 255, 255, 0.08);
-	color: rgba(226, 232, 240, 0.86);
+	background: var(--divider);
+	color: var(--text-dim);
 	font-size: 12px;
 	font-weight: 800;
 	line-height: 1;
 }
 
 .checkValue {
-	color: rgba(226, 232, 240, 0.86);
+	color: var(--text-dim);
 	font-size: 14px;
 	line-height: 1.35;
 	word-break: break-word;
 	text-align: right;
 }
 
-/* Profile selector (control tab) */
-.cardHead {
+.cardHeadTitle {
 	display: flex;
 	align-items: center;
 	gap: 12px;
-	margin-bottom: 16px;
+	margin: 0 0 10px;
+	color: var(--text-dim);
+	font-size: clamp(15px, 2.4vw, 19px);
+	font-weight: 650;
+	line-height: 1.2;
 }
 
 .cardHeadIco {
-	width: 24px;
-	height: 24px;
+	width: 20px;
+	height: 20px;
+	flex-shrink: 0;
 	fill: none;
-	stroke: var(--text-dim);
-	stroke-width: 1.7;
+	stroke: var(--accent);
+	stroke-width: 1.8;
 	stroke-linecap: round;
 	stroke-linejoin: round;
-}
-
-.cardHeadTitle {
-	font-size: 19px;
-	font-weight: 600;
-	color: var(--text-dim);
 }
 
 .profileSelect {
@@ -2478,10 +2602,10 @@ input[type="checkbox"] {
 	align-items: center;
 	justify-content: space-between;
 	gap: 12px;
-	min-height: 58px;
-	padding: 14px 18px;
+	min-height: 43px;
+	padding: 9px 16px;
 	border: none;
-	border-radius: 16px;
+	border-radius: 10px;
 	background: var(--surface-2);
 	color: var(--text);
 	font: inherit;
@@ -2500,8 +2624,8 @@ input[type="checkbox"] {
 }
 
 .profileSelectText {
-	font-size: 17px;
-	font-weight: 500;
+	font-size: clamp(15px, 2.4vw, 18px);
+	font-weight: 650;
 	letter-spacing: 0.01em;
 	white-space: nowrap;
 	overflow: hidden;
@@ -2531,7 +2655,7 @@ input[type="checkbox"] {
 	display: flex;
 	align-items: flex-end;
 	justify-content: center;
-	background: rgba(0, 0, 0, 0.55);
+	background: var(--overlay);
 }
 
 .sheet {
@@ -2541,7 +2665,7 @@ input[type="checkbox"] {
 	flex-direction: column;
 	background: var(--surface-sheet);
 	border-radius: 28px 28px 0 0;
-	box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.45);
+	box-shadow: 0 -12px 40px var(--shadow);
 	padding: 0 16px calc(16px + env(safe-area-inset-bottom));
 }
 
@@ -2550,7 +2674,7 @@ input[type="checkbox"] {
 	height: 4px;
 	margin: 14px auto 18px;
 	border-radius: 999px;
-	background: rgba(226, 228, 236, 0.45);
+	background: var(--text-faint);
 	cursor: pointer;
 }
 
@@ -2713,7 +2837,7 @@ input[type="checkbox"] {
 }
 
 .state-fail .metaPing {
-	color: #f2a7a7;
+	color: var(--error-text);
 	word-break: break-word;
 }
 
@@ -2726,11 +2850,11 @@ input[type="checkbox"] {
 }
 
 .pingDot.mid {
-	background: #e8c36a;
+	background: var(--warning);
 }
 
 .pingDot.bad {
-	background: #ef7a7a;
+	background: var(--error-text);
 }
 
 .pingDot.busy {
@@ -2773,177 +2897,204 @@ input[type="checkbox"] {
 	transform: translateY(100%);
 }
 
-/* Stats */
+.selectedProfileMeta {
+	margin-top: 10px;
+	overflow-wrap: anywhere;
+}
+
 .statsGrid {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));
-	gap: 14px;
-}
-
-.statItem {
-	background: var(--surface-2);
-	border: 1px solid rgba(255, 255, 255, 0.10);
-	border-radius: 18px;
-	padding: 16px;
-	min-height: 106px;
-	display: flex;
-	flex-direction: column;
-	justify-content: center;
-}
-
-.statLabel {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	font-size: 15px;
-	color: rgba(226, 232, 240, 0.75);
-	margin-bottom: 12px;
-}
-
-.statValue {
-	font-size: 24px;
-	font-weight: 800;
-	line-height: 1.2;
-	color: #ffffff;
-	word-break: break-word;
-}
-
-.chartWrap {
-	display: flex;
-	flex-direction: column;
 	gap: 12px;
 }
 
-/* TrafficChart рендерит внутренние элементы сам, scoped-атрибут есть только у корня .chartWrap,
-   поэтому стили внутренних элементов — через :deep() */
-.chartWrap :deep(.trafficSvg) {
-	width: 100%;
-	height: 240px;
+.trafficCard {
+	min-width: 0;
+	padding: 14px 18px 12px;
+}
+
+.statValue,
+.statTotal,
+.vpnDuration,
+.connectionsButton {
+	font-variant-numeric: tabular-nums;
+}
+
+.statValue {
+	font-size: clamp(22px, 3.8vw, 32px);
+	font-weight: 600;
+	line-height: 1.15;
+	overflow-wrap: anywhere;
+}
+
+.statTotal {
+	margin-top: 3px;
+	color: var(--text-dim);
+	font-size: clamp(14px, 2.1vw, 17px);
+}
+
+.trafficSparkline {
 	display: block;
-	background: var(--surface-2);
-	border: 1px solid rgba(255, 255, 255, 0.10);
-	border-radius: 18px;
+	width: 100%;
+	height: clamp(36px, 6vw, 57px);
+	margin-top: 5px;
+	fill: none;
+	stroke: var(--accent);
+	stroke-width: 2;
+	stroke-linecap: round;
+	stroke-linejoin: round;
 }
 
-.chartWrap :deep(.chartLegend) {
-	display: flex;
-	gap: 20px;
-	flex-wrap: wrap;
+.trafficError {
+	margin: 0;
 }
 
-.chartWrap :deep(.legendItem) {
-	display: inline-flex;
-	align-items: center;
+.appFooter {
+	flex-shrink: 0;
+	background: var(--bg);
+}
+
+.dashboardControls {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+	align-items: end;
 	gap: 8px;
-	font-size: 14px;
-	font-weight: 500;
+	padding: 10px 0 14px;
 	color: var(--text-dim);
 }
 
-.chartWrap :deep(.legendSwatch) {
-	width: 18px;
-	height: 4px;
-	border-radius: 999px;
-	display: inline-block;
+.vpnDuration {
+	grid-column: 1;
+	grid-row: 1;
+	line-height: 30px;
 }
 
-.chartWrap :deep(.legendSwatch.down),
-.seriesDot.down {
-	background: var(--chart-down);
-}
-
-.chartWrap :deep(.legendSwatch.up),
-.seriesDot.up {
-	background: var(--chart-up);
-}
-
-.seriesDot {
-	width: 10px;
-	height: 10px;
-	border-radius: 999px;
-	display: inline-block;
-	flex: 0 0 auto;
-}
-
-.chartEmpty {
-	height: 240px;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	background: var(--surface-2);
-	border: 1px solid rgba(255, 255, 255, 0.10);
-	border-radius: 18px;
-	color: rgba(226, 232, 240, 0.72);
-	font-size: 15px;
-}
-
-/* FAB */
 .fab {
-	position: fixed;
-	right: 22px;
-	bottom: 96px;
-	z-index: 30;
-	width: 68px;
-	height: 68px;
+	grid-column: 2;
+	grid-row: 1;
+	width: clamp(56px, 9.2vw, 82px);
+	aspect-ratio: 1;
+	display: grid;
+	place-items: center;
+	padding: 0;
 	border: none;
-	border-radius: 22px;
-	background: linear-gradient(180deg, #b48cff 0%, #8b5cf6 100%);
-	color: #ffffff;
-	font-size: 28px;
+	border-radius: 30%;
+	background: var(--vpn-button);
+	color: var(--vpn-button-text);
+	box-shadow: 0 6px 12px var(--shadow);
 	cursor: pointer;
-	box-shadow: 0 16px 28px rgba(139, 92, 246, 0.35);
-	display: flex;
-	align-items: center;
-	justify-content: center;
 }
 
-.fab.on {
-	background: linear-gradient(180deg, #ff7b7b 0%, #ef4444 100%);
-	box-shadow: 0 16px 28px rgba(239, 68, 68, 0.30);
+.fab:hover:enabled {
+	filter: brightness(1.05);
+}
+
+.fab:disabled {
+	cursor: default;
+}
+
+.fab:disabled:not([aria-busy="true"]) {
+	opacity: 0.55;
 }
 
 .fabIcon {
-	line-height: 1;
+	width: 31px;
+	height: 31px;
+	fill: currentColor;
 }
 
-/* Bottom nav */
+.vpnSpinner {
+	box-sizing: border-box;
+	width: 27px;
+	height: 27px;
+	border: 2.5px solid currentColor;
+	border-right-color: transparent;
+	border-radius: 50%;
+	animation: vpn-spin 0.8s linear infinite;
+}
+
+@keyframes vpn-spin {
+	to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.vpnSpinner,
+	.pingDot.busy {
+		animation: none;
+	}
+}
+
+.connectionsButton {
+	grid-column: 3;
+	grid-row: 1;
+	justify-self: end;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 0 4px 8px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+
+.connectionsButton:hover {
+	background: var(--hover);
+}
+
+.connectionsButton svg {
+	width: 22px;
+	height: 22px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 1.85;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
 .bottom-nav {
-	position: fixed;
-	left: 0;
-	right: 0;
-	bottom: 0;
-	z-index: 25;
 	display: grid;
 	grid-template-columns: 1fr 1fr;
-	gap: 0;
-	padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
-	background: rgba(22, 23, 27, 0.96);
-	backdrop-filter: blur(12px);
-	border-top: none;
+	padding: 6px var(--page-gutter) calc(7px + env(safe-area-inset-bottom));
+	background: var(--nav-bg);
 }
 
 .nav-btn {
-	border: none;
-	background: transparent;
-	color: rgba(226, 232, 240, 0.68);
-	padding: 10px 8px;
-	border-radius: 14px;
-	cursor: pointer;
 	display: flex;
 	flex-direction: column;
 	align-items: center;
-	gap: 4px;
-	transition: background 0.16s ease, color 0.16s ease;
+	gap: 3px;
+	padding: 2px 6px;
+	border: none;
+	border-radius: 12px;
+	background: transparent;
+	color: var(--text-dim);
+	cursor: pointer;
 }
 
-.nav-btn.active {
-	background: var(--accent-soft);
-	color: var(--accent);
+.nav-btn:hover {
+	background: var(--hover);
 }
 
 .nav-ico {
-	font-size: 20px;
-	line-height: 1;
+	display: grid;
+	place-items: center;
+	width: 54px;
+	height: 28px;
+	border-radius: 999px;
+}
+
+.nav-ico svg {
+	width: 20px;
+	height: 20px;
+	fill: currentColor;
+}
+
+.nav-btn.active .nav-ico {
+	background: var(--nav-selected);
+	color: var(--nav-selected-text);
 }
 
 .nav-txt {
@@ -2957,7 +3108,7 @@ input[type="checkbox"] {
 	position: fixed;
 	inset: 0;
 	z-index: 40;
-	background: rgba(7, 10, 16, 0.68);
+	background: var(--overlay);
 	backdrop-filter: blur(6px);
 	padding: 24px;
 	display: flex;
@@ -2969,9 +3120,9 @@ input[type="checkbox"] {
 	width: min(980px, 100%);
 	max-height: min(88vh, 920px);
 	background: var(--surface-sheet);
-	border: 1px solid rgba(255, 255, 255, 0.10);
+	border: 1px solid var(--border);
 	border-radius: 22px;
-	box-shadow: 0 18px 42px rgba(0, 0, 0, 0.40);
+	box-shadow: 0 18px 42px var(--shadow);
 	overflow: hidden;
 	display: flex;
 	flex-direction: column;
@@ -2982,14 +3133,14 @@ input[type="checkbox"] {
 	align-items: center;
 	justify-content: space-between;
 	padding: 18px 20px;
-	border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-	background: rgba(255, 255, 255, 0.02);
+	border-bottom: 1px solid var(--divider);
+	background: var(--hover);
 }
 
 .modalTitle {
 	font-weight: 800;
 	font-size: 18px;
-	color: #ffffff;
+	color: var(--text);
 }
 
 .appsMatchMode {
@@ -3017,20 +3168,10 @@ input[type="checkbox"] {
 	min-height: 0;
 }
 
-.configuredApps {
-	display: grid;
-	gap: 8px;
-}
-
-.configuredApps .chip {
-	min-width: 0;
-	overflow-wrap: anywhere;
-}
-
 .appRow {
 	text-align: left;
-	border: 1px solid rgba(255, 255, 255, 0.10);
-	background: #1e2431;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
 	border-radius: 16px;
 	padding: 14px 16px;
 	cursor: pointer;
@@ -3041,8 +3182,8 @@ input[type="checkbox"] {
 }
 
 .appRow:hover {
-	background: #242c3b;
-	border-color: rgba(96, 165, 250, 0.28);
+	background: var(--surface-3);
+	border-color: rgba(var(--accent-rgb), 0.28);
 }
 
 .appRow:disabled {
@@ -3051,8 +3192,8 @@ input[type="checkbox"] {
 }
 
 .appRow:disabled:hover {
-	background: #1e2431;
-	border-color: rgba(255, 255, 255, 0.10);
+	background: var(--surface-2);
+	border-color: var(--border);
 }
 
 .appMain {
@@ -3065,26 +3206,26 @@ input[type="checkbox"] {
 	font-weight: 800;
 	font-size: 17px;
 	line-height: 1.3;
-	color: #ffffff;
+	color: var(--text);
 	word-break: break-word;
 }
 
 .appTitle {
-	color: rgba(226, 232, 240, 0.78);
+	color: var(--text-dim);
 	font-size: 14px;
 	line-height: 1.4;
 	word-break: break-word;
 }
 
 .appPath {
-	color: rgba(226, 232, 240, 0.62);
+	color: var(--text-dim);
 	font-size: 13px;
 	line-height: 1.45;
 	word-break: break-all;
 }
 
 .updateCard {
-	border: 1px solid rgba(168, 196, 255, 0.35);
+	border: 1px solid rgba(var(--accent-rgb), 0.35);
 }
 
 .updateHead {
@@ -3105,7 +3246,7 @@ input[type="checkbox"] {
 	font-size: 12px;
 	font-weight: 600;
 	background: rgba(248, 113, 113, 0.15);
-	color: #fca5a5;
+	color: var(--error-text);
 }
 
 .updateNotes {
@@ -3127,6 +3268,7 @@ input[type="checkbox"] {
 	margin: 4px 0 12px;
 	font-size: 12.5px;
 }
+
 
 .reconnectCard {
 	display: flex;
@@ -3182,7 +3324,7 @@ input[type="checkbox"] {
 }
 
 .connBadge.viaDirect {
-	background: rgba(127, 212, 160, 0.12);
+	background: var(--hover);
 	color: var(--good);
 }
 
@@ -3195,25 +3337,12 @@ input[type="checkbox"] {
 
 .modalHint {
 	padding: 14px 18px;
-	border-top: 1px solid rgba(255, 255, 255, 0.08);
-	background: rgba(255, 255, 255, 0.02);
+	border-top: 1px solid var(--divider);
+	background: var(--hover);
 }
 
 /* Mobile */
 @media (max-width: 760px) {
-	.app {
-		padding: 0 14px 108px;
-	}
-
-	.topbar {
-		margin: 0 -14px;
-		padding: 18px 14px 14px;
-	}
-
-	.title {
-		font-size: 24px;
-	}
-
 	.appsMatchMode {
 		align-items: stretch;
 		flex-direction: column;
@@ -3226,16 +3355,11 @@ input[type="checkbox"] {
 	}
 
 	.card {
-		padding: 16px;
-		border-radius: 18px;
+		padding: 14px;
 	}
 
 	.card-title {
 		font-size: 20px;
-	}
-
-	.statsGrid {
-		grid-template-columns: 1fr;
 	}
 
 	.row-between {
@@ -3261,11 +3385,5 @@ input[type="checkbox"] {
 		border-radius: 20px 20px 0 0;
 	}
 
-	.fab {
-		right: 16px;
-		bottom: 92px;
-		width: 64px;
-		height: 64px;
-	}
 }
 </style>
