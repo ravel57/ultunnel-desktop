@@ -53,11 +53,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(single_instance_init(|app, _argv, _cwd| {
             info!("Повторный запуск приложения — показываем существующее окно");
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            show_main_window(app);
         }));
     #[cfg(target_os = "macos")]
     {
@@ -192,8 +188,15 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } if !EXITING.load(Ordering::SeqCst) => {
+            show_main_window(app_handle);
+        }
+        tauri::RunEvent::ExitRequested { api, .. } => {
             if EXITING.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -206,5 +209,14 @@ pub fn run() {
                 app.exit(0);
             });
         }
+        _ => {}
     });
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
 }
