@@ -75,6 +75,16 @@ body {
 	background: var(--bg);
 	color: var(--text);
 	font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+	user-select: none;
+	-webkit-user-select: none;
+}
+
+input,
+textarea,
+[contenteditable="true"],
+.error {
+	user-select: text;
+	-webkit-user-select: text;
 }
 
 button,

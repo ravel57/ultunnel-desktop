@@ -60,7 +60,12 @@ fn proxy_connect(
     let mut response = Vec::new();
     while !response.ends_with(b"\r\n\r\n") && response.len() < 8192 {
         let mut byte = [0];
-        socket.read_exact(&mut byte).map_err(|e| e.to_string())?;
+        socket.read_exact(&mut byte).map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                "iperf3: таймаут подключения к сессии".to_string()
+            }
+            _ => e.to_string(),
+        })?;
         response.push(byte[0]);
     }
     if !String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200")
@@ -288,10 +293,6 @@ pub fn open_session(proxy_port: u16, url: &str) -> Result<(IperfSession, Instant
 }
 
 fn open_session_with_cancel(proxy_port: u16, url: &str, cancelled: &impl Fn() -> bool) -> Result<(IperfSession, Instant), String> {
-    if cancelled() {
-        return Err("Замер прерван".into());
-    }
-    let started = Instant::now();
     let client = reqwest::blocking::Client::builder()
         .proxy(
             reqwest::Proxy::all(format!("http://127.0.0.1:{proxy_port}"))
@@ -301,43 +302,61 @@ fn open_session_with_cancel(proxy_port: u16, url: &str, cancelled: &impl Fn() ->
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .post(url)
-        .header("Accept", "application/json")
-        .send()
-        .map_err(|e| format!("Сессия iperf3: {}", e.without_url()))?;
-    let status = response.status();
-    let retry = response
-        .headers()
-        .get("Retry-After")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<u32>().ok());
-    let body = response.text().map_err(|e| e.to_string())?;
-    if cancelled() {
-        return Err("Замер прерван".into());
-    }
-    if status.as_u16() != 200 {
-        let message = serde_json::from_str::<Value>(&body)
-            .ok()
-            .and_then(|v| v["error"].as_str().map(str::to_string))
-            .unwrap_or_else(|| format!("HTTP {status}"));
-        return Err(format!(
-            "Сессия iperf3: {message}{}",
-            if status.as_u16() == 429 {
-                retry
-                    .map(|s| format!("; повторите через {s} с"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
+
+    for attempt in 0..2 {
+        if cancelled() {
+            return Err("Замер прерван".into());
+        }
+        let started = Instant::now();
+        let response = client
+            .post(url)
+            .header("Accept", "application/json")
+            .send()
+            .map_err(|e| format!("Сессия iperf3: {}", e.without_url()))?;
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get("Retry-After")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok());
+        let body = response.text().map_err(|e| e.to_string())?;
+        if cancelled() {
+            return Err("Замер прерван".into());
+        }
+        if status.as_u16() == 429 && attempt == 0 {
+            let wait_secs = retry.unwrap_or(2).clamp(1, 5);
+            for _ in 0..(wait_secs * 5) {
+                if cancelled() {
+                    return Err("Замер прерван".into());
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
-        ));
+            continue;
+        }
+        if status.as_u16() != 200 {
+            let message = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(format!(
+                "Сессия iperf3: {message}{}",
+                if status.as_u16() == 429 {
+                    retry
+                        .map(|s| format!("; повторите через {s} с"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        let session = IperfSession::parse(&body)?;
+        let expires_at = started + Duration::from_secs(u64::from(session.expires_in_seconds));
+        if Instant::now() >= expires_at {
+            return Err("Сессия iperf3 истекла".into());
+        }
+        return Ok((session, expires_at));
     }
-    let session = IperfSession::parse(&body)?;
-    let expires_at = started + Duration::from_secs(u64::from(session.expires_in_seconds));
-    if Instant::now() >= expires_at {
-        return Err("Сессия iperf3 истекла".into());
-    }
-    Ok((session, expires_at))
+    Err("iperf3: сервер занят".into())
 }
 
 #[cfg(test)]

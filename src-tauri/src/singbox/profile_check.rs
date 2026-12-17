@@ -711,6 +711,7 @@ pub async fn check_profiles(
     app: AppHandle,
     state: SharedState<'_>,
     full: Option<bool>,
+    profiles: Option<Vec<String>>,
 ) -> Result<Vec<ProfileCheckResult>, String> {
     let _check_guard = try_begin_profile_check().map_err(|e| {
         warn!("Проверка профилей не начата: {}", e);
@@ -718,7 +719,18 @@ pub async fn check_profiles(
     })?;
     CANCELLED.store(false, Ordering::Relaxed);
     let state_arc = state.inner().clone();
-    let configs = { state_arc.configs.lock().unwrap().clone() };
+    let all_configs = { state_arc.configs.lock().unwrap().clone() };
+    let configs: Vec<ProxyConfig> = match profiles {
+        Some(selected) if !selected.is_empty() => {
+            let wanted: HashSet<String> = selected.into_iter().collect();
+            all_configs
+                .iter()
+                .filter(|c| wanted.contains(&c.name))
+                .cloned()
+                .collect()
+        }
+        _ => all_configs.clone(),
+    };
 
     if configs.is_empty() {
         warn!("Проверка профилей не начата: список профилей пуст");
@@ -773,7 +785,7 @@ pub async fn check_profiles(
                         results.extend(join_all(tasks).await);
                         if full.unwrap_or(false) {
                             let panel_snis =
-                                speed_test::sibling_snis(configs.iter().map(|c| {
+                                speed_test::sibling_snis(all_configs.iter().map(|c| {
                                     (c.name.as_str(), speed_test::profile_sni(&c.config))
                                 }));
                             let mut queue: Vec<usize> =

@@ -128,10 +128,15 @@ pub struct LocalSettings {
     /// Версия приложения при прошлом запуске — чтобы сообщить об успешном обновлении.
     #[serde(default)]
     pub last_run_version: Option<String>,
+
+    /// Язык интерфейса: "system" (автоопределение), "ru" или "en".
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_true() -> bool { true }
 fn default_subscription_update_hours() -> u32 { 6 }
+fn default_language() -> String { "system".to_string() }
 
 /// Настройки приложения, которые UI меняет одним объектом.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +151,8 @@ pub struct AppOptions {
     pub bypass_lan: bool,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 impl LocalSettings {
@@ -159,6 +166,7 @@ impl LocalSettings {
             subscription_update_hours: self.subscription_update_hours,
             bypass_lan: self.bypass_lan,
             auto_update: self.auto_update,
+            language: crate::i18n::normalize_language_pref(&self.language),
         }
     }
 
@@ -171,6 +179,7 @@ impl LocalSettings {
         self.subscription_update_hours = o.subscription_update_hours.clamp(1, 168);
         self.bypass_lan = o.bypass_lan;
         self.auto_update = o.auto_update;
+        self.language = crate::i18n::normalize_language_pref(&o.language);
     }
 }
 
@@ -198,6 +207,7 @@ impl Default for LocalSettings {
             resume_vpn_after_update: false,
             update_attempted_version: None,
             last_run_version: None,
+            language: default_language(),
         }
     }
 }

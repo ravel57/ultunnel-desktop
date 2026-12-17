@@ -6,22 +6,22 @@
 				v-if="activeTab === 'settings' && settingsSection"
 				class="backBtn"
 				@click="openSettingsSection(null)"
-				title="Назад"
+				:title="t('back')"
 			>
 				<span class="backIco">‹</span>
-				<span>Настройки</span>
+				<span>{{ t('settings') }}</span>
 			</button>
 			<div class="titleRow">
 				<h1 class="title">{{ pageTitle }}</h1>
 				<details v-if="activeTab === 'control'" ref="dashboardMenu" class="dashboardMenu" @focusout="onDashboardMenuFocusOut">
-					<summary aria-label="Действия" title="Действия">
+					<summary :aria-label="t('actions')" :title="t('actions')">
 						<svg viewBox="0 0 24 24" aria-hidden="true">
 							<circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/>
 						</svg>
 					</summary>
 					<div class="dashboardMenuItems">
-						<button type="button" :disabled="loadingConfigs || checkingProfiles" @click="closeDashboardMenu(); refreshConfigs()">Обновить конфиги</button>
-						<button type="button" @click="closeDashboardMenu(); openLogs()">Открыть логи</button>
+						<button type="button" :disabled="loadingConfigs || checkingProfiles" @click="closeDashboardMenu(); refreshConfigs()">{{ t('refreshConfigs') }}</button>
+						<button type="button" @click="closeDashboardMenu(); openLogs()">{{ t('openLogs') }}</button>
 					</div>
 				</details>
 			</div>
@@ -31,34 +31,34 @@
 		<div v-if="activeTab === 'control'" class="page">
 			<div v-if="showUpdateBanner" class="card updateCard">
 				<div class="updateHead">
-					<span class="updateTitle">Доступна версия {{ update.available?.version }}</span>
-					<span v-if="update.available?.mandatory" class="updateBadge">обязательное</span>
+					<span class="updateTitle">{{ t('updateAvailable', { version: update.available?.version || '' }) }}</span>
+					<span v-if="update.available?.mandatory" class="updateBadge">{{ t('updateMandatory') }}</span>
 				</div>
 				<div class="muted updateNotes" v-if="update.available?.releaseNotes">{{ update.available?.releaseNotes }}</div>
 
 				<template v-if="update.downloading">
 					<div class="progressBar"><div class="progressFill" :style="{width: updatePercent + '%'}"></div></div>
 					<div class="muted updateProgressText">
-						Загрузка {{ formatBytes(update.downloadedBytes) }}<template v-if="update.totalBytes"> из {{ formatBytes(update.totalBytes) }}</template>
+						{{ t('updateDownloadingProgress', { downloaded: formatBytes(update.downloadedBytes) }) }}<template v-if="update.totalBytes">{{ t('updateDownloadingOf', { total: formatBytes(update.totalBytes) }) }}</template>
 					</div>
 				</template>
-				<div v-else-if="update.installing" class="muted">Установка… приложение перезапустится.</div>
+				<div v-else-if="update.installing" class="muted">{{ t('updateInstalling') }}</div>
 
 				<div class="actions" v-if="!update.installing">
 					<button class="btn" @click="installUpdate" :disabled="update.downloading || updateBusy">
-						{{ update.ready ? 'Установить и перезапустить' : 'Обновить' }}
+						{{ update.ready ? t('updateInstallRestart') : t('updateNow') }}
 					</button>
-					<button v-if="!update.available?.mandatory" class="btn btn-ghost" @click="dismissUpdate">Позже</button>
+					<button v-if="!update.available?.mandatory" class="btn btn-ghost" @click="dismissUpdate">{{ t('later') }}</button>
 				</div>
 				<div class="muted updateHint" v-if="appOptions.autoUpdate && !update.installing">
-					Обновление скачается и установится автоматически, когда VPN будет выключен.
+					{{ t('updateAutoHint') }}
 				</div>
 				<div v-if="update.error" class="error">{{ update.error }}</div>
 			</div>
 
 			<div v-if="vpnReconnecting" class="card reconnectCard">
 				<span class="pingDot busy"></span>
-				<span>{{ vpnMessage || 'Переподключение…' }}</span>
+				<span>{{ vpnMessage || t('reconnecting') }}</span>
 			</div>
 
 			<div v-if="isRunning" class="statsGrid">
@@ -85,12 +85,12 @@
 						<path d="M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/>
 						<path d="M14 3v5h5M9.5 13h6M9.5 17h6"/>
 					</svg>
-					Профили
+					{{ t('profiles') }}
 				</h2>
 
 				<button class="profileSelect" @click="openProfileSheet" :disabled="loadingProfiles">
 					<span class="profileSelectText" :class="{ placeholder: !selectedProfile }">
-						{{ loadingProfiles ? 'Загрузка…' : (selectedProfile || (profiles.length ? 'Выберите профиль' : 'Профили не загружены')) }}
+						{{ loadingProfiles ? t('loading') : (selectedProfile || (profiles.length ? t('selectProfile') : t('profilesNotLoaded'))) }}
 					</span>
 					<svg class="profileSelectChevron" viewBox="0 0 24 24" aria-hidden="true">
 						<path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4"/>
@@ -101,17 +101,16 @@
 					<span v-if="selectedProfileDetails.flag" class="metaFlag">{{ selectedProfileDetails.flag }}</span>
 					<span v-if="selectedProfileDetails.pingMs != null" class="metaPing">
 						<span class="pingDot" :class="pingClass(selectedProfileDetails.pingMs)"></span>
-						{{ selectedProfileDetails.pingMs }} мс
+						{{ selectedProfileDetails.pingMs }} {{ t('ms') }}
 					</span>
 					<span v-if="selectedProfileDetails.ip">{{ selectedProfileDetails.ip }}</span>
 				</div>
 
 				<div v-if="appOptions.autoBestServer && profiles.length" class="muted" style="margin-top:10px">
-					Автовыбор: при подключении выбирается лучший сервер по последней проверке,
-					а если он перестанет отвечать — следующий.
+					{{ t('autoBestHint') }}
 				</div>
 				<div v-if="!profiles.length && !loadingProfiles" class="muted" style="margin-top:12px">
-					Добавьте ключ доступа в настройках и нажмите «Обновить конфиги».
+					{{ t('noProfilesHint') }}
 				</div>
 				<div v-if="errorText && !profileSheetOpen" class="error">{{ errorText }}</div>
 			</div>
@@ -122,12 +121,12 @@
 			<!-- Settings root: access key + list of sections -->
 			<template v-if="!settingsSection">
 				<div class="card">
-					<div class="card-title">Ключ доступа</div>
+					<div class="card-title">{{ t('accessKey') }}</div>
 
 					<input
 						class="input"
 						type="text"
-						placeholder="Введите ключ доступа…"
+						:placeholder="t('accessKeyPlaceholder')"
 						v-model="accessKey"
 						@blur="saveAccessKey"
 						@keyup.enter="saveAccessKey"
@@ -135,7 +134,7 @@
 
 					<div class="actions">
 						<button class="btn" @click="refreshConfigs" :disabled="loadingConfigs || checkingProfiles">
-							{{ loadingConfigs ? 'Обновление…' : 'Обновить конфиги' }}
+							{{ loadingConfigs ? t('refreshing') : t('refreshConfigs') }}
 						</button>
 					</div>
 
@@ -151,7 +150,7 @@
 					>
 						<span class="menuIco">{{ s.icon }}</span>
 						<span class="menuText">
-							<span class="menuTitle">{{ s.title }}</span>
+							<span class="menuTitle">{{ t(s.titleKey) }}</span>
 							<span class="menuSub">{{ settingsSummary(s.id) }}</span>
 						</span>
 						<span class="menuChevron">›</span>
@@ -163,19 +162,27 @@
 			<!-- Application -->
 			<template v-else-if="settingsSection === 'app'">
 				<div class="card">
-					<div class="card-title">Оформление</div>
+					<div class="card-title">{{ t('appearance') }}</div>
 					<label class="setting-row">
-						<span class="setting-label">Тема</span>
+						<span class="setting-label">{{ t('theme') }}</span>
 						<select class="select" v-model="appearance">
-							<option value="system">Системная</option>
-							<option value="light">Светлая</option>
-							<option value="dark">Тёмная</option>
+							<option value="system">{{ t('themeSystem') }}</option>
+							<option value="light">{{ t('themeLight') }}</option>
+							<option value="dark">{{ t('themeDark') }}</option>
+						</select>
+					</label>
+					<label class="setting-row">
+						<span class="setting-label">{{ t('language') }}</span>
+						<select class="select" v-model="appOptions.language" @change="onLanguageChange">
+							<option value="system">{{ t('languageSystem') }}</option>
+							<option value="en">English</option>
+							<option value="ru">Русский</option>
 						</select>
 					</label>
 				</div>
 
 				<div class="card">
-					<div class="card-title">Запуск</div>
+					<div class="card-title">{{ t('launch') }}</div>
 
 					<label class="row">
 						<input
@@ -184,7 +191,7 @@
 							:disabled="autostartLoading"
 							@change="saveAutostart"
 						/>
-						<span>Автозапуск при старте системы</span>
+						<span>{{ t('autostartLabel') }}</span>
 					</label>
 
 					<div class="muted" style="margin-top:6px" v-if="autostartNote">
@@ -193,87 +200,85 @@
 
 					<label class="row">
 						<input type="checkbox" v-model="appOptions.connectOnLaunch" @change="saveAppOptions()"/>
-						<span>Подключаться к VPN при запуске приложения</span>
+						<span>{{ t('connectOnLaunch') }}</span>
 					</label>
 				</div>
 
 				<div class="card">
-					<div class="card-title">Подключение</div>
+					<div class="card-title">{{ t('connection') }}</div>
 
 					<label class="row">
 						<input type="checkbox" v-model="appOptions.autoReconnect" @change="saveAppOptions()"/>
-						<span>Автоматически переподключаться при обрыве</span>
+						<span>{{ t('autoReconnect') }}</span>
 					</label>
 					<div class="muted optionHint">
-						Если ядро VPN упало или сервер перестал отвечать, приложение переподключится само.
+						{{ t('autoReconnectHint') }}
 					</div>
 
 					<label class="row">
 						<input type="checkbox" v-model="appOptions.autoBestServer" @change="saveAppOptions()"/>
-						<span>Автовыбор лучшего сервера</span>
+						<span>{{ t('autoBestServer') }}</span>
 					</label>
 					<div class="muted optionHint">
-						Подключаться к серверу с лучшей оценкой по последней проверке (пинг и скорость)
-						и переключаться на следующий, если текущий не отвечает. Ручной выбор сервера выключает автовыбор.
+						{{ t('autoBestServerHint') }}
 					</div>
 
 					<label class="row">
 						<input type="checkbox" v-model="appOptions.notificationsEnabled" @change="saveAppOptions()"/>
-						<span>Системные уведомления</span>
+						<span>{{ t('systemNotifications') }}</span>
 					</label>
 					<div class="muted optionHint">
-						Обрыв и восстановление соединения, смена сервера, подключение из трея.
+						{{ t('systemNotificationsHint') }}
 					</div>
 				</div>
 
 				<div class="card">
-					<div class="card-title">Подписка</div>
+					<div class="card-title">{{ t('subscription') }}</div>
 					<label class="row">
 						<input type="checkbox" v-model="appOptions.subscriptionAutoUpdate" @change="saveAppOptions()"/>
-						<span>Обновлять список серверов в фоне</span>
+						<span>{{ t('subscriptionAutoUpdate') }}</span>
 					</label>
 					<div class="setting-row" v-if="appOptions.subscriptionAutoUpdate">
-						<span class="setting-label">Интервал</span>
+						<span class="setting-label">{{ t('interval') }}</span>
 						<select class="select" v-model.number="appOptions.subscriptionUpdateHours" @change="saveAppOptions()">
 							<option v-for="h in subscriptionIntervals" :key="h" :value="h">{{ formatHours(h) }}</option>
 						</select>
 					</div>
 					<div class="muted optionHint">
-						Если сервер подписки недоступен, используется сохранённый список.
+						{{ t('subscriptionHint') }}
 					</div>
 				</div>
 
 				<div class="card">
-					<div class="card-title">О приложении</div>
+					<div class="card-title">{{ t('aboutApp') }}</div>
 					<div class="kv">
-						<span class="k">Версия приложения</span>
+						<span class="k">{{ t('appVersion') }}</span>
 						<span class="v">{{ update.currentVersion || '—' }}</span>
 					</div>
 					<div class="kv">
-						<span class="k">Версия ядра</span>
+						<span class="k">{{ t('coreVersion') }}</span>
 						<span class="v">{{ dashboard.coreVersion }}</span>
 					</div>
 
 					<template v-if="update.supported">
 						<label class="row">
 							<input type="checkbox" v-model="appOptions.autoUpdate" @change="saveAppOptions()"/>
-							<span>Устанавливать обновления автоматически</span>
+							<span>{{ t('autoUpdateLabel') }}</span>
 						</label>
 						<div class="muted optionHint">
-							Новая версия скачивается в фоне и ставится, когда VPN выключен и окно не используется.
-							Обязательные обновления ставятся сразу, VPN после перезапуска подключится снова.
+							{{ t('autoUpdateHint') }}
 						</div>
 
 						<div class="actions">
 							<button class="btn btn-ghost" @click="checkUpdates" :disabled="update.checking || update.downloading || update.installing">
-								{{ update.checking ? 'Проверка…' : 'Проверить обновления' }}
+								{{ update.checking ? t('checking') : t('checkUpdates') }}
 							</button>
 							<button
 								v-if="update.available"
 								class="btn"
 								@click="installUpdate"
 								:disabled="update.downloading || update.installing || updateBusy"
-							>Обновить до {{ update.available.version }}</button>
+							>{{ t('updateToVersion', { version: update.available.version }) }}</button>
 						</div>
 						<div class="muted" style="margin-top:8px">{{ updateStatusText }}</div>
 						<div v-if="update.error" class="error">{{ update.error }}</div>
@@ -286,60 +291,58 @@
 				<div class="card">
 					<label class="row">
 						<input type="checkbox" v-model="appOptions.bypassLan" @change="saveAppOptions(true)"/>
-						<span>Локальная сеть напрямую</span>
+						<span>{{ t('bypassLan') }}</span>
 					</label>
 					<div class="muted optionHint">
-						Адреса 192.168.x.x, 10.x.x.x, 172.16–31.x.x и другие частные диапазоны идут мимо VPN,
-						чтобы работали принтеры, NAS и роутер.
+						{{ t('bypassLanHint') }}
 					</div>
 				</div>
 
 				<div class="card">
 					<label class="row">
 						<input type="checkbox" v-model="split.enabled" @change="saveSplit"/>
-						<span>Раздельная маршрутизация</span>
+						<span>{{ t('splitRouting') }}</span>
 					</label>
 				</div>
 
 				<div class="card">
-					<div class="card-title">Приложения через прокси</div>
+					<div class="card-title">{{ t('proxyApps') }}</div>
 					<div class="splitBlock">
 						<div class="row">
-							<button class="btn btn-ghost" @click="openAppsPicker('proxyApps')">Выбрать из запущенных
-							</button>
+							<button class="btn btn-ghost" @click="openAppsPicker('proxyApps')">{{ t('pickRunningApps') }}</button>
 						</div>
 						<div class="chips">
 							<span class="chip" v-for="a in split.proxyApps" :key="a">
 								{{ a }} <button class="chipX" @click="removeFrom('proxyApps', a)">×</button>
 							</span>
 						</div>
-						<div class="muted" v-if="!split.proxyApps.length">Список пуст</div>
+						<div class="muted" v-if="!split.proxyApps.length">{{ t('listEmpty') }}</div>
 					</div>
 				</div>
 
 				<div class="card">
-					<div class="card-title">Домены через прокси</div>
+					<div class="card-title">{{ t('proxyDomains') }}</div>
 					<div class="splitBlock">
 						<div class="row">
 							<input
 								class="input"
 								v-model="newProxyDomain"
-								placeholder="например: google.com"
+								:placeholder="t('domainPlaceholder')"
 								@keyup.enter="addTo('proxyDomains','newProxyDomain')"
 							/>
-							<button class="btn" @click="addTo('proxyDomains','newProxyDomain')">Добавить</button>
+							<button class="btn" @click="addTo('proxyDomains','newProxyDomain')">{{ t('add') }}</button>
 						</div>
 						<div class="chips">
 							<span class="chip" v-for="d in split.proxyDomains" :key="d">
 								{{ d }} <button class="chipX" @click="removeFrom('proxyDomains', d)">×</button>
 							</span>
 						</div>
-						<div class="muted" v-if="!split.proxyDomains.length">Список пуст</div>
+						<div class="muted" v-if="!split.proxyDomains.length">{{ t('listEmpty') }}</div>
 					</div>
 				</div>
 
 				<div class="card">
-					<div class="card-title">Браузерный прокси</div>
+					<div class="card-title">{{ t('browserProxy') }}</div>
 					<label class="row">
 						<input
 							type="checkbox"
@@ -347,21 +350,21 @@
 							:disabled="!split.enabled"
 							@change="saveSocks5Inbound"
 						/>
-						<span>Включить браузерный прокси</span>
+						<span>{{ t('enableBrowserProxy') }}</span>
 					</label>
 					<div class="muted" v-if="!split.enabled" style="margin-top:6px">
-						Доступно только при включенной «Раздельной маршрутизации».
+						{{ t('browserProxyHint') }}
 					</div>
 				</div>
 
 				<div class="card">
-					<div class="card-title">Импорт и экспорт</div>
+					<div class="card-title">{{ t('importExport') }}</div>
 					<div class="muted" style="margin-bottom:12px">
-						Раздельная маршрутизация, локальная сеть, браузерный прокси и DNS-серверы в JSON-файле.
+						{{ t('importExportHint') }}
 					</div>
 					<div class="actions">
-						<button class="btn btn-ghost" @click="exportRouting" :disabled="routingIoBusy">Экспорт…</button>
-						<button class="btn btn-ghost" @click="importRouting" :disabled="routingIoBusy">Импорт…</button>
+						<button class="btn btn-ghost" @click="exportRouting" :disabled="routingIoBusy">{{ t('exportBtn') }}</button>
+						<button class="btn btn-ghost" @click="importRouting" :disabled="routingIoBusy">{{ t('importBtn') }}</button>
 					</div>
 					<div v-if="routingIoNote" :class="routingIoError ? 'error' : 'muted'" style="margin-top:8px">
 						{{ routingIoNote }}
@@ -373,18 +376,17 @@
 			<template v-else-if="settingsSection === 'dns'">
 				<div class="card">
 					<div class="muted" style="margin-bottom:8px">
-						Если список пуст, используется DNS из профиля. Первый сервер — основной.
-						Форматы: <b>1.1.1.1</b>, <b>tls://dns.google</b>, <b>https://cloudflare-dns.com/dns-query</b>,
+						{{ t('dnsHintPrefix') }}<b>1.1.1.1</b>, <b>tls://dns.google</b>, <b>https://cloudflare-dns.com/dns-query</b>,
 						<b>tcp://8.8.8.8</b>.
 					</div>
 					<div class="row">
 						<input
 							class="input"
 							v-model="newDnsServer"
-							placeholder="например: 1.1.1.1 или tls://dns.google"
+							:placeholder="t('dnsPlaceholder')"
 							@keyup.enter="addDnsServer"
 						/>
-						<button class="btn" @click="addDnsServer">Добавить</button>
+						<button class="btn" @click="addDnsServer">{{ t('add') }}</button>
 					</div>
 					<div class="chips">
 						<span class="chip" v-for="d in dnsServers" :key="d">
@@ -399,9 +401,9 @@
 			<template v-else-if="settingsSection === 'logs'">
 				<div class="card">
 					<div class="muted" style="margin-bottom:14px">
-						Файл логов приложения откроется в системном просмотрщике.
+						{{ t('logsHint') }}
 					</div>
-					<button class="btn btn-ghost" @click="openLogs">Открыть логи</button>
+					<button class="btn btn-ghost" @click="openLogs">{{ t('openLogs') }}</button>
 					<div v-if="errorText" class="error">{{ errorText }}</div>
 				</div>
 			</template>
@@ -410,7 +412,7 @@
 
 	<footer class="appFooter">
 		<div v-if="activeTab === 'control'" class="dashboardControls">
-			<time v-if="isRunning && connectedSinceMs != null" class="vpnDuration" :datetime="'PT' + elapsedSeconds + 'S'" aria-label="Время подключения">
+			<time v-if="isRunning && connectedSinceMs != null" class="vpnDuration" :datetime="'PT' + elapsedSeconds + 'S'" :aria-label="t('connectionDurationAria')">
 				{{ connectionDuration }}
 			</time>
 
@@ -434,8 +436,8 @@
 				v-if="isRunning"
 				type="button"
 				class="connectionsButton"
-				:aria-label="'Активные соединения: ' + dashboard.activeConnections"
-				title="Активные соединения"
+				:aria-label="t('activeConnectionsAria', { count: dashboard.activeConnections })"
+				:title="t('activeConnections')"
 				@click="openConnections"
 			>
 				{{ dashboard.activeConnections }}
@@ -445,7 +447,7 @@
 			</button>
 		</div>
 
-		<nav class="bottom-nav" aria-label="Основная навигация">
+		<nav class="bottom-nav" :aria-label="t('mainNavigation')">
 			<button
 				class="nav-btn"
 				type="button"
@@ -458,7 +460,7 @@
 						<path d="M3 3h8v8H3zm10 0h8v5h-8zM3 13h8v8H3zm10-3h8v11h-8z"/>
 					</svg>
 				</span>
-				<span class="nav-txt">Панель управления</span>
+				<span class="nav-txt">{{ t('dashboard') }}</span>
 			</button>
 
 			<button
@@ -473,7 +475,7 @@
 						<path d="M19.43 12.98a8 8 0 0 0 0-1.96l2.11-1.65-2-3.46-2.49 1a7.7 7.7 0 0 0-1.69-.98L15 3h-6l-.36 2.93c-.6.24-1.17.57-1.69.98l-2.49-1-2 3.46 2.11 1.65a8 8 0 0 0 0 1.96l-2.11 1.65 2 3.46 2.49-1c.52.41 1.09.74 1.69.98L9 21h6l.36-2.93c.6-.24 1.17-.57 1.69-.98l2.49 1 2-3.46zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" fill-rule="evenodd"/>
 					</svg>
 				</span>
-				<span class="nav-txt">Настройки</span>
+				<span class="nav-txt">{{ t('settings') }}</span>
 			</button>
 		</nav>
 	</footer>
@@ -482,27 +484,27 @@
 	<div v-if="appsModalOpen" class="modalOverlay" @click.self="closeAppsPicker">
 		<div class="modal">
 			<div class="modalHead">
-				<div class="modalTitle">Запущенные приложения</div>
+				<div class="modalTitle">{{ t('runningApps') }}</div>
 				<button class="btn btn-ghost" @click="closeAppsPicker">✕</button>
 			</div>
 
 			<div class="appsMatchMode">
-				<label class="setting-label" for="apps-match-mode">Сопоставлять приложение по</label>
+				<label class="setting-label" for="apps-match-mode">{{ t('matchAppBy') }}</label>
 				<select id="apps-match-mode" class="select" v-model="appsMatchMode">
-					<option value="path">Абсолютному пути</option>
-					<option value="name">Имени исполняемого файла</option>
+					<option value="path">{{ t('matchByPath') }}</option>
+					<option value="name">{{ t('matchByName') }}</option>
 				</select>
 			</div>
 
 			<div class="row appsSearchRow">
-				<input class="input" v-model="appsSearch" placeholder="Поиск: имя / путь / заголовок окна…"/>
+				<input class="input" v-model="appsSearch" :placeholder="t('appsSearchPlaceholder')"/>
 				<button class="btn" @click="refreshRunningApps" :disabled="appsLoading">
-					{{ appsLoading ? 'Обновление…' : 'Обновить' }}
+					{{ appsLoading ? t('refreshing') : t('refresh') }}
 				</button>
 			</div>
 
 			<div class="appsList">
-				<div v-if="appsLoading" class="muted">Загрузка…</div>
+				<div v-if="appsLoading" class="muted">{{ t('loading') }}</div>
 				<button
 					v-for="a in appsLoading ? [] : filteredRunningApps"
 					:key="a.pid + ':' + (a.path || a.name)"
@@ -513,22 +515,22 @@
 					<div class="appMain">
 						<div class="appName">{{ a.name }}</div>
 						<div class="appTitle" v-if="a.title">{{ a.title }}</div>
-						<div class="appTitle" v-if="configuredApps.includes(runningAppValue(a))">Уже добавлено</div>
+						<div class="appTitle" v-if="configuredApps.includes(runningAppValue(a))">{{ t('alreadyAdded') }}</div>
 					</div>
 					<div class="appPath">{{ a.path || '—' }}</div>
 				</button>
 
 				<div class="muted" v-if="!appsLoading && !filteredRunningApps.length">
-					Ничего не найдено
+					{{ t('nothingFound') }}
 				</div>
 			</div>
 
 			<div class="modalHint muted">
 				<template v-if="appsMatchMode === 'path'">
-					Будет создано правило <b>process_path</b> с абсолютным путём к исполняемому файлу.
+					{{ t('rulePathHintBefore') }}<b>process_path</b>{{ t('rulePathHintAfter') }}
 				</template>
 				<template v-else>
-					Будет создано правило <b>process_name</b> с именем исполняемого файла.
+					{{ t('ruleNameHintBefore') }}<b>process_name</b>{{ t('ruleNameHintAfter') }}
 				</template>
 			</div>
 		</div>
@@ -539,13 +541,13 @@
 	<div v-if="connectionsOpen" class="modalOverlay" @click.self="closeConnections">
 		<div class="modal">
 			<div class="modalHead">
-				<div class="modalTitle">Активные соединения · {{ connections.length }}</div>
+				<div class="modalTitle">{{ t('activeConnections') }} · {{ connections.length }}</div>
 				<button class="btn btn-ghost" @click="closeConnections">✕</button>
 			</div>
 
 			<div class="row appsSearchRow">
-				<input class="input" v-model="connectionsSearch" placeholder="Поиск: домен / IP / процесс / маршрут…"/>
-				<button class="btn btn-ghost" @click="closeAllConnections" :disabled="!connections.length">Закрыть все</button>
+				<input class="input" v-model="connectionsSearch" :placeholder="t('connectionsSearchPlaceholder')"/>
+				<button class="btn btn-ghost" @click="closeAllConnections" :disabled="!connections.length">{{ t('closeAll') }}</button>
 			</div>
 
 			<div v-if="connectionsError" class="error">{{ connectionsError }}</div>
@@ -568,19 +570,19 @@
 							v-if="canAddToProxy(c)"
 							class="linkBtn"
 							@click="addConnectionDomain(c)"
-							title="Добавить домен в «Домены через прокси»"
-						>+ в прокси</button>
-						<button class="chipX" @click="closeConnection(c.id)" title="Закрыть соединение">×</button>
+							:title="t('addToProxyTitle')"
+						>{{ t('addToProxyBtn') }}</button>
+						<button class="chipX" @click="closeConnection(c.id)" :title="t('closeConnectionTitle')">×</button>
 					</div>
 				</div>
 
 				<div class="muted" v-if="!filteredConnections.length">
-					{{ connectionsLoaded ? 'Нет соединений' : 'Загрузка…' }}
+					{{ connectionsLoaded ? t('noConnections') : t('loading') }}
 				</div>
 			</div>
 
 			<div class="modalHint muted">
-				Метка показывает, куда идёт соединение: <b>proxy</b> — через VPN, <b>direct</b> — напрямую.
+				{{ t('connectionsHintPrefix') }}<b>proxy</b>{{ t('connectionsHintProxy') }}<b>direct</b>{{ t('connectionsHintDirect') }}
 			</div>
 		</div>
 	</div>
@@ -588,15 +590,30 @@
 	<!-- Profiles bottom sheet -->
 	<Transition name="sheet">
 		<div v-if="profileSheetOpen" class="sheetOverlay" @click.self="closeProfileSheet">
-			<div class="sheet" role="dialog" aria-label="Профили">
+			<div class="sheet" role="dialog" :aria-label="t('profiles')">
 				<div class="sheetGrabber" @click="closeProfileSheet"></div>
 
 				<div class="sheetHead">
-					<div class="sheetTitle">Профили</div>
+					<div class="sheetTitle">{{ t('profiles') }}</div>
 					<div class="sheetActions">
+						<button
+							v-if="profiles.length"
+							type="button"
+							class="sheetSearchToggle"
+							:class="{ active: profileSearchOpen }"
+							@click="toggleProfileSearch"
+							:title="t('searchProfilesPlaceholder')"
+							:aria-label="t('searchProfilesPlaceholder')"
+							:aria-expanded="profileSearchOpen"
+						>
+							<svg viewBox="0 0 24 24" aria-hidden="true">
+								<circle cx="11" cy="11" r="7"/>
+								<path d="M20 20l-4.2-4.2"/>
+							</svg>
+						</button>
 						<template v-if="checkingProfiles">
-							<span class="sheetProgress">Проверка {{ profileCheckProgress }} / {{ profileCheckTotal || profiles.length }}</span>
-							<button class="linkBtn" @click="cancelMeasurement">Остановить</button>
+							<span class="sheetProgress">{{ t('checkProgress', { done: profileCheckProgress, total: profileCheckTotal || profiles.length }) }}</span>
+							<button class="linkBtn" @click="cancelMeasurement">{{ t('stop') }}</button>
 						</template>
 						<template v-else>
 							<button class="linkBtn" @click="checkProfiles(false)" :disabled="checkDisabled">
@@ -604,23 +621,78 @@
 									<path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.8 16a5 5 0 0 1 6.4 0"/>
 									<circle cx="12" cy="19.3" r="1.2"/>
 								</svg>
-								Проверить
+								{{ t('check') }}
 							</button>
-							<button class="linkBtn" @click="checkProfiles(true)" :disabled="checkDisabled">
-								<svg class="linkBtnIco" viewBox="0 0 24 24" aria-hidden="true">
-									<path d="M4 16a8 8 0 1 1 16 0M12 16l4-5"/>
-								</svg>
-								Скорость
-							</button>
+							<div class="speedMenuWrap">
+								<button
+									type="button"
+									class="linkBtn"
+									@click.stop="toggleSpeedMenu"
+									:disabled="checkDisabled"
+									:aria-expanded="speedMenuOpen"
+								>
+									<svg class="linkBtnIco" viewBox="0 0 24 24" aria-hidden="true">
+										<path d="M4 16a8 8 0 1 1 16 0M12 16l4-5"/>
+									</svg>
+									{{ t('speed') }}
+								</button>
+								<div v-if="speedMenuOpen" class="speedMenuBackdrop" @click="closeSpeedMenu"></div>
+								<div v-if="speedMenuOpen" class="speedMenu" @click.stop @keydown.escape.stop="closeSpeedMenu">
+									<div class="speedMenuHeader">
+										<span class="speedMenuTitle">{{ t('selectServersForSpeedTest') }}</span>
+									</div>
+									<div class="speedMenuList">
+										<label
+											v-for="server in speedServerGroups"
+											:key="server.name"
+											class="speedMenuItem"
+										>
+											<input
+												type="checkbox"
+												:checked="speedSelectedServers.includes(server.name)"
+												@change="toggleSpeedServer(server.name)"
+											/>
+											<span class="speedMenuItemName">{{ server.name }}</span>
+										</label>
+									</div>
+									<div class="speedMenuFooter">
+										<button
+											type="button"
+											class="btn btn-primary speedMenuStart"
+											:disabled="speedSelectedServers.length === 0 || checkDisabled"
+											@click="startSelectedSpeedTest"
+										>
+											{{ t('startSpeedTest') }}
+										</button>
+									</div>
+								</div>
+							</div>
 						</template>
 					</div>
+				</div>
+
+				<div v-if="profiles.length && profileSearchOpen" class="sheetSearchRow">
+					<input
+						ref="profileSearchInput"
+						class="input"
+						v-model="profileSearch"
+						:placeholder="t('searchProfilesPlaceholder')"
+						@keydown.escape.stop="closeProfileSearch"
+					/>
+					<button
+						type="button"
+						class="btn btn-ghost"
+						@click="profileSearch ? (profileSearch = '', focusProfileSearch()) : closeProfileSearch()"
+						:title="t('clearSearch')"
+						:aria-label="t('clearSearch')"
+					>✕</button>
 				</div>
 
 				<div v-if="errorText" class="error sheetError">{{ errorText }}</div>
 
 				<div class="sheetList">
 					<button
-						v-for="p in profileItems"
+						v-for="p in filteredProfileItems"
 						:key="p.name"
 						class="profileItem"
 						:class="['state-' + p.state, { selected: p.name === selectedProfile }]"
@@ -633,7 +705,7 @@
 							<span v-if="p.state === 'ok'" class="profileMeta">
 								<span v-if="p.flag" class="metaFlag">{{ p.flag }}</span>
 								<span v-if="p.pingMs !== null" class="metaPing">
-									<span class="pingDot" :class="pingClass(p.pingMs)"></span>{{ p.pingMs }} мс
+									<span class="pingDot" :class="pingClass(p.pingMs)"></span>{{ p.pingMs }} {{ t('ms') }}
 								</span>
 								<span v-if="p.down !== null">↓{{ p.down }}</span>
 								<span v-if="p.up !== null">↑{{ p.up }}</span>
@@ -649,7 +721,7 @@
 							</span>
 
 							<span v-else-if="p.state === 'pending'" class="profileMeta">
-								<span class="metaDim">Ожидает очереди</span>
+								<span class="metaDim">{{ t('waitingQueue') }}</span>
 							</span>
 						</span>
 
@@ -659,7 +731,10 @@
 					</button>
 
 					<div v-if="!profiles.length" class="muted sheetEmpty">
-						Профили не загружены. Нажмите «Обновить конфиги» в настройках.
+						{{ t('sheetEmpty') }}
+					</div>
+					<div v-else-if="!filteredProfileItems.length" class="muted sheetEmpty">
+						{{ t('nothingFound') }}
 					</div>
 				</div>
 			</div>
@@ -670,6 +745,17 @@
 
 <script lang="ts">
 import { rankProfiles, serverScore, loadMeasurements, mergeMeasurement as mergeStoredMeasurement } from './serverRating.js'
+import {
+	type LanguagePref,
+	type ResolvedLang,
+	type TranslationKey,
+	detectBrowserLanguage,
+	normalizeLanguagePref,
+	readLanguagePref,
+	resolveLanguage,
+	saveLanguagePref,
+	translate,
+} from './i18n'
 import {defineComponent} from 'vue'
 import {invoke, isTauri} from '@tauri-apps/api/core'
 import {getCurrentWindow} from '@tauri-apps/api/window'
@@ -687,10 +773,10 @@ function readAppearance(): Appearance {
 	return 'dark'
 }
 
-const vpnActionLabels = {
-	starting: 'Запуск VPN…',
-	stopping: 'Остановка VPN…',
-	restarting: 'Перезапуск VPN…',
+const vpnActionLabelKeys: Record<'starting' | 'stopping' | 'restarting', TranslationKey> = {
+	starting: 'vpnStarting',
+	stopping: 'vpnStopping',
+	restarting: 'vpnRestarting',
 }
 
 type SplitListKey = "bypassApps" | "proxyApps" | "bypassDomains" | "proxyDomains";
@@ -719,6 +805,7 @@ type AppOptions = {
 	subscriptionUpdateHours: number
 	bypassLan: boolean
 	autoUpdate: boolean
+	language: LanguagePref
 }
 
 type VpnStatus = {
@@ -803,6 +890,7 @@ function defaultAppOptions(): AppOptions {
 		subscriptionUpdateHours: 6,
 		bypassLan: true,
 		autoUpdate: true,
+		language: readLanguagePref(),
 	}
 }
 
@@ -831,11 +919,11 @@ type AppMatchMode = 'path' | 'name'
 
 type SettingsSectionId = 'app' | 'routing' | 'dns' | 'logs'
 
-const SETTINGS_SECTIONS: { id: SettingsSectionId; title: string; icon: string }[] = [
-	{id: 'app', title: 'Приложение', icon: '⚙'},
-	{id: 'routing', title: 'Маршрутизация', icon: '⇄'},
-	{id: 'dns', title: 'DNS серверы', icon: '◎'},
-	{id: 'logs', title: 'Логи', icon: '☰'},
+const SETTINGS_SECTIONS: { id: SettingsSectionId; titleKey: TranslationKey; icon: string }[] = [
+	{id: 'app', titleKey: 'sectionApp', icon: '⚙'},
+	{id: 'routing', titleKey: 'sectionRouting', icon: '⇄'},
+	{id: 'dns', titleKey: 'sectionDns', icon: '◎'},
+	{id: 'logs', titleKey: 'sectionLogs', icon: '☰'},
 ]
 
 type ProfileCheckStatus = 'pending' | 'checking' | 'success' | 'fail'
@@ -922,10 +1010,15 @@ export default defineComponent({
 
 	data: () => ({
 		appearance: readAppearance(),
+		systemLanguage: detectBrowserLanguage() as ResolvedLang,
 		activeTab: 'control' as 'control' | 'settings',
 		settingsSection: null as SettingsSectionId | null,
 		settingsSections: SETTINGS_SECTIONS,
 		profileSheetOpen: false,
+		profileSearchOpen: false,
+		profileSearch: '' as string,
+		speedMenuOpen: false,
+		speedSelectedServers: [] as string[],
 		// «сейчас» для подписей «N мин.»; обновляется таймером статистики
 
 		isRunning: false,
@@ -1061,6 +1154,16 @@ export default defineComponent({
 	},
 
 	methods: {
+		t(key: TranslationKey, params?: Record<string, string | number>): string {
+			return translate(this.resolvedLanguage, key, params)
+		},
+
+		onLanguageChange() {
+			this.appOptions.language = normalizeLanguagePref(this.appOptions.language)
+			saveLanguagePref(this.appOptions.language)
+			void this.saveAppOptions()
+		},
+
 		applyAppearance() {
 			document.documentElement.dataset.appearance = this.appearance === 'system'
 				? (systemAppearance.matches ? 'dark' : 'light')
@@ -1068,11 +1171,70 @@ export default defineComponent({
 		},
 
 		openProfileSheet() {
+			this.profileSearchOpen = false
+			this.profileSearch = ''
+			this.speedMenuOpen = false
+			this.speedSelectedServers = []
 			this.profileSheetOpen = true
 		},
 
+		focusProfileSearch() {
+			void this.$nextTick(() => {
+				const input = this.$refs.profileSearchInput as HTMLInputElement | undefined
+				input?.focus()
+			})
+		},
+
+		toggleProfileSearch() {
+			if (this.profileSearchOpen) {
+				this.closeProfileSearch()
+			} else {
+				this.profileSearchOpen = true
+				this.focusProfileSearch()
+			}
+		},
+
+		closeProfileSearch() {
+			this.profileSearchOpen = false
+			this.profileSearch = ''
+		},
+
 		closeProfileSheet() {
+			this.speedMenuOpen = false
 			this.profileSheetOpen = false
+		},
+
+		toggleSpeedMenu() {
+			if (this.speedMenuOpen) {
+				this.closeSpeedMenu()
+			} else {
+				this.speedSelectedServers = []
+				this.speedMenuOpen = true
+			}
+		},
+
+		closeSpeedMenu() {
+			this.speedMenuOpen = false
+		},
+
+		toggleSpeedServer(name: string) {
+			const idx = this.speedSelectedServers.indexOf(name)
+			if (idx >= 0) {
+				this.speedSelectedServers.splice(idx, 1)
+			} else {
+				this.speedSelectedServers.push(name)
+			}
+		},
+
+		startSelectedSpeedTest() {
+			if (this.speedSelectedServers.length === 0) return
+			const chosen = new Set(this.speedSelectedServers)
+			const selectedProfiles = this.speedServerGroups
+				.filter(group => chosen.has(group.name))
+				.flatMap(group => group.profiles)
+			if (selectedProfiles.length === 0) return
+			this.speedMenuOpen = false
+			void this.checkProfiles(true, selectedProfiles)
 		},
 
 		async chooseProfile(name: string) {
@@ -1134,30 +1296,33 @@ export default defineComponent({
 		settingsSummary(id: SettingsSectionId): string {
 			switch (id) {
 				case 'app': {
-					const parts = [`Версия ${this.update.currentVersion || '—'}`, `автозапуск: ${this.autostartEnabled ? 'вкл' : 'выкл'}`]
-					if (this.update.available) parts.push(`доступна ${this.update.available.version}`)
-					if (this.appOptions.autoReconnect) parts.push('автопереподключение')
-					if (this.appOptions.autoBestServer) parts.push('автовыбор сервера')
+					const parts = [
+						this.t('summaryVersion', { version: this.update.currentVersion || '—' }),
+						this.t(this.autostartEnabled ? 'summaryAutostartOn' : 'summaryAutostartOff'),
+					]
+					if (this.update.available) parts.push(this.t('summaryUpdateAvailable', { version: this.update.available.version }))
+					if (this.appOptions.autoReconnect) parts.push(this.t('summaryAutoReconnect'))
+					if (this.appOptions.autoBestServer) parts.push(this.t('summaryAutoBest'))
 					return parts.join(' · ')
 				}
 				case 'routing': {
-					const lan = this.appOptions.bypassLan ? ' · LAN напрямую' : ''
-					if (!this.split.enabled) return 'Раздельная маршрутизация выключена' + lan
+					const lan = this.appOptions.bypassLan ? this.t('summaryLanDirect') : ''
+					if (!this.split.enabled) return this.t('summarySplitOff') + lan
 					const apps = this.split.proxyApps.length
 					const domains = this.split.proxyDomains.length
-					return `Включена · приложений: ${apps}, доменов: ${domains}` + lan
+					return this.t('summarySplitOn', { apps, domains }) + lan
 				}
 				case 'dns':
 					return this.dnsServers.length
-						? `Серверов: ${this.dnsServers.length} · основной ${this.dnsServers[0]}`
-						: 'Из профиля'
+						? this.t('summaryDnsServers', { count: this.dnsServers.length, primary: this.dnsServers[0] })
+						: this.t('summaryDnsFromProfile')
 				case 'logs':
-					return 'Файл логов приложения'
+					return this.t('summaryLogs')
 			}
 		},
 
         mergeMeasurement(result: ProfileCheckResult, preserveSpeed: boolean): ProfileCheckResult {
-            if (this.measurementCancelling && result.error?.includes('прерван')) {
+            if (this.measurementCancelling && (result.error?.includes('прерван') || result.error?.toLowerCase().includes('cancel') || result.error?.toLowerCase().includes('abort'))) {
                 return this.measurementsBeforeRun.find(r => r.name === result.name) || {name: result.name, ok: false, status: 'pending'}
             }
             return mergeStoredMeasurement(result, this.getProfileCheckResult(result.name), preserveSpeed)
@@ -1170,13 +1335,13 @@ export default defineComponent({
             this.measurementUnlisteners.push(await listen<ProfileCheckResult>('server-measurement', event => {
                 this.upsertProfileCheckResult(this.mergeMeasurement(event.payload, !this.measuringFull || !event.payload.speedMeasuredAt))
                 if (this.measuringFull && event.payload.ok && !event.payload.speedMeasuredAt) {
-                    this.speedProgress[event.payload.name] = 'Ожидание замера скорости…'
+                    this.speedProgress[event.payload.name] = this.t('waitingSpeedTest')
                 } else { delete this.speedProgress[event.payload.name] }
                 this.persistMeasurements()
             }))
             this.measurementUnlisteners.push(await listen<{name: string, phase: string, liveMbps: number}>('server-speed-progress', event => {
                 const p = event.payload
-                this.speedProgress[p.name] = `${p.phase === 'download' ? '↓' : '↑'} ${p.liveMbps.toFixed(1)} Мбит/с…`
+                this.speedProgress[p.name] = this.t('mbpsLive', { arrow: p.phase === 'download' ? '↓' : '↑', mbps: p.liveMbps.toFixed(1) })
             }))
 			if (this.profileCheckUnlisten) return
 
@@ -1269,7 +1434,7 @@ export default defineComponent({
 					return
 				}
 				if (!this.selectedProfile && !(this.appOptions.autoBestServer && this.profiles.length)) {
-					this.errorText = 'Выберите профиль'
+					this.errorText = this.t('selectProfile')
 					return
 				}
 				this.vpnAction = 'starting'
@@ -1342,34 +1507,65 @@ export default defineComponent({
 			}
 		},
 
-		async checkProfiles(full = false) {
+		async checkProfiles(full = false, selectedProfiles?: string[]) {
 			if (this.checkingProfiles || this.vpnBusy || this.vpnReconnecting) return
+			const targetList = selectedProfiles && selectedProfiles.length > 0 ? selectedProfiles : this.profiles
+			const targetSet = new Set(targetList)
 			try {
 				this.errorText = ''
+				this.speedMenuOpen = false
 				this.checkingProfiles = true
                 this.measuringFull = full
                 this.measurementCancelling = false
                 this.measurementsBeforeRun = [...this.profileCheckResults]
 				this.profileCheckCurrent = ''
 				this.profileCheckProgress = 0
-				this.profileCheckTotal = this.profiles.length
+				this.profileCheckTotal = targetList.length
 				this.speedProgress = {}
-				this.profileCheckResults = this.profiles.map(name => ({
-                    ...this.getProfileCheckResult(name),
-					name,
-					ok: false,
-					ip: null,
-					error: null,
-					status: 'pending' as ProfileCheckStatus,
-				}))
+				this.profileCheckResults = this.profiles.map(name => {
+					const existing = this.getProfileCheckResult(name)
+					if (!targetSet.has(name)) {
+						return existing ?? {
+							name,
+							ok: false,
+							ip: null,
+							error: null,
+							status: 'pending' as ProfileCheckStatus,
+						}
+					}
+					return {
+						...existing,
+						name,
+						ok: false,
+						ip: null,
+						error: null,
+						status: 'pending' as ProfileCheckStatus,
+					}
+				}).filter(r => targetSet.has(r.name) || r.status !== 'pending')
 
 				const wasRunning = this.isRunning
 				this.isRunning = false
 				this.resetDashboardTraffic()
 
-				const results = await invoke<ProfileCheckResult[]>('check_profiles', {full})
+				const payload: { full: boolean; profiles?: string[] } = { full }
+				if (selectedProfiles && selectedProfiles.length > 0) {
+					payload.profiles = selectedProfiles
+				}
+				const results = await invoke<ProfileCheckResult[]>('check_profiles', payload)
 				if (Array.isArray(results)) {
-                    this.profileCheckResults = results.map(r => this.mergeMeasurement(r, !full || !r.speedMeasuredAt)).filter(r => r.status !== 'pending')
+					const byName = new Map<string, ProfileCheckResult>()
+					for (const prev of this.profileCheckResults) {
+						if (!targetSet.has(prev.name) && prev.status !== 'pending') {
+							byName.set(prev.name, prev)
+						}
+					}
+					for (const r of results) {
+						const merged = this.mergeMeasurement(r, !full || !r.speedMeasuredAt)
+						if (merged.status !== 'pending') {
+							byName.set(merged.name, merged)
+						}
+					}
+					this.profileCheckResults = Array.from(byName.values())
 				}
                 this.persistMeasurements()
 				this.profileCheckCurrent = ''
@@ -1441,7 +1637,7 @@ export default defineComponent({
 		async saveSettings() {
 			await invoke("set_access_key", {key: this.accessKey})
 			await invoke("set_split_routing", {split: this.split})
-			alert("Настройки сохранены")
+			alert(this.t('settingsSaved'))
 		},
 
 		async loadUpdateState() {
@@ -1482,12 +1678,12 @@ export default defineComponent({
 
 		openPrivacy() {
 			// UI-заглушка
-			this.errorText = 'Политика конфиденциальности: пока не реализовано'
+			this.errorText = this.t('privacyPolicyUnimplemented')
 		},
 
 		openAbout() {
 			// UI-заглушка
-			this.errorText = 'О приложении: пока не реализовано'
+			this.errorText = this.t('aboutUnimplemented')
 		},
 
 		async openAppsPicker(target: SplitListKey) {
@@ -1592,10 +1788,10 @@ export default defineComponent({
 				this.autostartOsEnabled = enabled
 				if (enabled !== desired) {
 					this.autostartNote = desired
-						? 'Автозапуск сохранён как включённый, но в системе сейчас выключен.'
-						: 'Автозапуск сохранён как выключенный, но в системе сейчас включён.'
+						? this.t('autostartMismatchOn')
+						: this.t('autostartMismatchOff')
 				} else {
-					this.autostartNote = enabled ? 'В системе: включено.' : 'В системе: выключено.'
+					this.autostartNote = enabled ? this.t('autostartSystemOn') : this.t('autostartSystemOff')
 				}
 			} catch (e: any) {
 				this.autostartNote = String(e)
@@ -1611,6 +1807,7 @@ export default defineComponent({
 				await invoke<void>('set_autostart_enabled', {enabled: this.autostartEnabled})
 				await this.loadAutostart()
 			} catch (e: any) {
+				this.autostartEnabled = this.autostartOsEnabled
 				this.autostartNote = String(e)
 			} finally {
 				this.autostartLoading = false
@@ -1649,7 +1846,7 @@ export default defineComponent({
 				if (this.isRunning && history === this.trafficHistory) {
 					this.dashboard.upBps = 0
 					this.dashboard.downBps = 0
-					this.statsError = 'Статистика недоступна: ' + String(error)
+					this.statsError = this.t('statsUnavailable', { error: String(error) })
 				}
 			} finally {
 				this.statsLoading = false
@@ -1710,8 +1907,13 @@ export default defineComponent({
 
 		async loadAppOptions() {
 			try {
+				const sysLang = await invoke<string>('get_system_language').catch(() => '')
+				if (sysLang === 'ru' || sysLang === 'en') this.systemLanguage = sysLang
 				const opts = await invoke<AppOptions>('get_app_options')
-				this.appOptions = {...defaultAppOptions(), ...opts}
+				const merged = {...defaultAppOptions(), ...opts}
+				merged.language = normalizeLanguagePref(merged.language)
+				this.appOptions = merged
+				saveLanguagePref(merged.language)
 				const st = await invoke<VpnStatus>('get_vpn_status')
 				if (st) this.applyVpnStatus(st)
 			} catch (e: any) {
@@ -1730,9 +1932,9 @@ export default defineComponent({
 		},
 
 		formatHours(h: number): string {
-			if (h === 1) return 'каждый час'
-			if (h === 24) return 'раз в сутки'
-			return `каждые ${h} ч`
+			if (h === 1) return this.t('everyHour')
+			if (h === 24) return this.t('oncePerDay')
+			return this.t('everyNHours', { hours: h })
 		},
 
 		// Бэкенду нужен рейтинг серверов для автовыбора: только серверы с оценкой, лучшие первыми.
@@ -1829,7 +2031,7 @@ export default defineComponent({
 			this.routingIoNote = ''
 			this.routingIoError = false
 			try {
-				if (await invoke<boolean>('export_routing_settings')) this.routingIoNote = 'Настройки сохранены в файл'
+				if (await invoke<boolean>('export_routing_settings')) this.routingIoNote = this.t('routingExported')
 			} catch (e: any) {
 				this.routingIoNote = String(e)
 				this.routingIoError = true
@@ -1848,7 +2050,7 @@ export default defineComponent({
 				await this.loadSocks5Inbound()
 				await this.loadDnsServers()
 				await this.loadAppOptions()
-				this.routingIoNote = 'Настройки импортированы'
+				this.routingIoNote = this.t('routingImported')
 				await this.restartVpnToApply()
 			} catch (e: any) {
 				this.routingIoNote = String(e)
@@ -1883,12 +2085,22 @@ export default defineComponent({
 				try { localStorage.setItem(appearanceKey, value) } catch { /* Storage may be unavailable. */ }
 			},
 		},
+		resolvedLanguage: {
+			immediate: true,
+			handler(lang: ResolvedLang) {
+				document.documentElement.lang = lang
+			},
+		},
 		rankedProfiles() {
 			this.pushProfileRanking()
 		},
 	},
 
 	computed: {
+		resolvedLanguage(): ResolvedLang {
+			return resolveLanguage(this.appOptions.language, this.systemLanguage)
+		},
+
 		showUpdateBanner(): boolean {
 			const a = this.update.available
 			if (!a) return false
@@ -1903,32 +2115,32 @@ export default defineComponent({
 
 		updateStatusText(): string {
 			const u = this.update
-			if (u.checking) return 'Проверка обновлений…'
-			if (u.installing) return 'Установка обновления…'
-			if (u.downloading) return `Загрузка обновления: ${this.updatePercent}%`
+			if (u.checking) return this.t('updateChecking')
+			if (u.installing) return this.t('updateInstallingShort')
+			if (u.downloading) return this.t('updateDownloadingPercent', { percent: this.updatePercent })
 			if (u.available) {
 				return u.ready
-					? `Версия ${u.available.version} скачана и готова к установке`
-					: `Доступна версия ${u.available.version}`
+					? this.t('updateReadyToInstall', { version: u.available.version })
+					: this.t('updateAvailable', { version: u.available.version })
 			}
 			if (u.lastCheckedAt) {
-				return `Установлена последняя версия · проверено ${new Date(u.lastCheckedAt * 1000).toLocaleString()}`
+				return this.t('updateUpToDate', { time: new Date(u.lastCheckedAt * 1000).toLocaleString(this.resolvedLanguage === 'ru' ? 'ru-RU' : 'en-US') })
 			}
-			return 'Обновления проверяются автоматически раз в 6 часов'
+			return this.t('updateAutoCheckNote')
 		},
 
 		trafficCards() {
 			return [
 				{
 					direction: 'up',
-					label: 'Отправка',
+					label: this.t('upload'),
 					speed: this.dashboard.upBps,
 					total: this.dashboard.uploadTotal,
 					path: trafficPath(this.trafficHistory.map(point => point.up)),
 				},
 				{
 					direction: 'down',
-					label: 'Получение',
+					label: this.t('download'),
 					speed: this.dashboard.downBps,
 					total: this.dashboard.downloadTotal,
 					path: trafficPath(this.trafficHistory.map(point => point.down)),
@@ -1956,8 +2168,8 @@ export default defineComponent({
 		},
 
 		vpnButtonLabel(): string {
-			if (this.vpnAction) return vpnActionLabels[this.vpnAction]
-			return this.vpnActive ? 'Остановить VPN' : 'Запустить VPN'
+			if (this.vpnAction) return this.t(vpnActionLabelKeys[this.vpnAction])
+			return this.vpnActive ? this.t('vpnStop') : this.t('vpnStart')
 		},
 
 		vpnActive(): boolean {
@@ -1986,8 +2198,8 @@ export default defineComponent({
 					: ok ? 'ok' : 'fail'
 				const live = this.speedProgress[name] || ''
 				const note = state === 'ok' ? (live || r.speedError || '')
-					: state === 'checking' ? (live || 'Проверка…')
-					: state === 'fail' ? (r.error || 'Ошибка проверки')
+					: state === 'checking' ? (live || this.t('checking'))
+					: state === 'fail' ? (r.error || this.t('checkError'))
 					: ''
 				return {
 					name,
@@ -2001,11 +2213,36 @@ export default defineComponent({
 			})
 		},
 
+		filteredProfileItems(): ProfileItemView[] {
+			const q = (this.profileSearch || '').trim().toLowerCase()
+			if (!q) return this.profileItems
+			return this.profileItems.filter(p => {
+				if (p.name.toLowerCase().includes(q)) return true
+				const r = this.getProfileCheckResult(p.name)
+				return [r.country, r.city, r.ip].some(v => (v || '').toLowerCase().includes(q))
+			})
+		},
+
+		speedServerGroups(): Array<{ name: string; profiles: string[] }> {
+			const groups = new Map<string, string[]>()
+			for (const profileName of this.profiles) {
+				const idx = profileName.lastIndexOf('-')
+				const server = idx > 0 ? profileName.slice(0, idx) : profileName
+				const list = groups.get(server)
+				if (list) {
+					list.push(profileName)
+				} else {
+					groups.set(server, [profileName])
+				}
+			}
+			return Array.from(groups.entries()).map(([name, profiles]) => ({ name, profiles }))
+		},
+
         rankedProfiles(): string[] { return rankProfiles(this.profiles, this.profileCheckResults) },
 		pageTitle(): string {
-			if (this.activeTab === 'control') return 'Панель управления'
+			if (this.activeTab === 'control') return this.t('dashboard')
 			const section = this.settingsSections.find(s => s.id === this.settingsSection)
-			return section ? section.title : 'Настройки'
+			return section ? this.t(section.titleKey) : this.t('settings')
 		},
 
 		profileCheckPercent(): number {
@@ -2744,6 +2981,145 @@ input[type="checkbox"] {
 .linkBtnIco circle {
 	fill: currentColor;
 	stroke: none;
+}
+
+.speedMenuWrap {
+	position: relative;
+}
+
+.speedMenuBackdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 40;
+}
+
+.speedMenu {
+	position: absolute;
+	top: calc(100% + 6px);
+	right: 0;
+	z-index: 50;
+	width: 260px;
+	max-width: calc(100vw - 48px);
+	background: var(--surface-2, var(--surface));
+	border: 1px solid var(--border);
+	border-radius: 14px;
+	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+	padding: 10px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.speedMenuHeader {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 2px 4px;
+}
+
+.speedMenuTitle {
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-dim);
+}
+
+.speedMenuList {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	max-height: 220px;
+	overflow-y: auto;
+}
+
+.speedMenuItem {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px 8px;
+	border-radius: 8px;
+	cursor: pointer;
+	font-size: 13px;
+	color: var(--text);
+}
+
+.speedMenuItem:hover {
+	background: var(--surface-hover, rgba(255, 255, 255, 0.06));
+}
+
+.speedMenuItem input[type="checkbox"] {
+	accent-color: var(--accent);
+	width: 15px;
+	height: 15px;
+	margin: 0;
+	cursor: pointer;
+	flex-shrink: 0;
+}
+
+.speedMenuItemName {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.speedMenuFooter {
+	display: flex;
+	justify-content: flex-end;
+	padding-top: 4px;
+	border-top: 1px solid var(--border);
+}
+
+.speedMenuStart {
+	width: 100%;
+	padding: 7px 12px;
+	font-size: 13px;
+}
+
+.sheetSearchToggle {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 30px;
+	height: 30px;
+	padding: 0;
+	border: 0;
+	border-radius: 50%;
+	background: transparent;
+	color: var(--text-dim);
+	cursor: pointer;
+	transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.sheetSearchToggle:hover {
+	background: var(--hover);
+	color: var(--text);
+}
+
+.sheetSearchToggle.active {
+	background: var(--accent-soft);
+	color: var(--accent);
+}
+
+.sheetSearchToggle svg {
+	width: 16px;
+	height: 16px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 2;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+.sheetSearchRow {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin: 0 0 12px;
+}
+
+.sheetSearchRow .input {
+	flex: 1;
+	min-width: 0;
 }
 
 .sheetError {

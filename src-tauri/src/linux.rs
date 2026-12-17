@@ -21,10 +21,20 @@ pub(crate) fn relaunch_as_root_if_needed() -> Result<(), String> {
     let xauthority = std::env::var("XAUTHORITY").unwrap_or_default();
     let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
     let dbus_session_bus_address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let orig_home = std::env::var("HOME").unwrap_or_default();
+    let orig_xdg_config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_default();
 
     let mut cmd = std::process::Command::new("pkexec");
 
     cmd.arg("env");
+
+    if !orig_home.is_empty() {
+        cmd.arg(format!("ULTUNNEL_ORIG_HOME={orig_home}"));
+    }
+
+    if !orig_xdg_config_home.is_empty() {
+        cmd.arg(format!("ULTUNNEL_ORIG_XDG_CONFIG_HOME={orig_xdg_config_home}"));
+    }
 
     if !display.is_empty() {
         cmd.arg(format!("DISPLAY={display}"));

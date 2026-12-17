@@ -957,7 +957,15 @@ pub(crate) fn on_startup(app: &AppHandle, state: &Arc<AppState>) -> bool {
     };
     if let Some(prev) = previous.filter(|p| is_newer(&current, p)) {
         info!("Приложение обновлено: {} → {}", prev, current);
-        notify(app, "ULtunnel обновлён", &format!("Установлена версия {current}"));
+        notify(
+            app,
+            crate::i18n::tr("ULtunnel обновлён", "ULtunnel updated"),
+            &if crate::i18n::is_ru() {
+                format!("Установлена версия {current}")
+            } else {
+                format!("Installed version {current}")
+            },
+        );
     }
 
     if UPDATE_HOST.is_none() || !auto {
@@ -1026,11 +1034,19 @@ pub(crate) fn spawn_update_loop(app: AppHandle, state: Arc<AppState>) {
                     if notified.as_deref() != Some(release.version.as_str()) {
                         *notified = Some(release.version.clone());
                         let body = if release.mandatory {
-                            format!("Версия {} обязательна к установке. Откройте приложение, чтобы обновиться", release.version)
+                            if crate::i18n::is_ru() {
+                                format!("Версия {} обязательна к установке. Откройте приложение, чтобы обновиться", release.version)
+                            } else {
+                                format!("Version {} is required. Open the app to update", release.version)
+                            }
                         } else {
-                            format!("Доступна версия {}. Откройте приложение, чтобы обновиться", release.version)
+                            if crate::i18n::is_ru() {
+                                format!("Доступна версия {}. Откройте приложение, чтобы обновиться", release.version)
+                            } else {
+                                format!("Version {} is available. Open the app to update", release.version)
+                            }
                         };
-                        notify(&app, "Доступно обновление ULtunnel", &body);
+                        notify(&app, crate::i18n::tr("Доступно обновление ULtunnel", "ULtunnel update available"), &body);
                     }
                 }
             }

@@ -3,6 +3,7 @@ mod autostart;
 mod browser_api;
 mod configs;
 mod helper;
+mod i18n;
 #[cfg(target_os = "linux")]
 mod linux;
 mod logging;
@@ -97,6 +98,7 @@ pub fn run() {
             let settings_path = app_data_dir.join("config.json");
 
             let settings = LocalSettings::load(&settings_path);
+            i18n::set_language(&settings.language);
             let configs_path = configs_path_from_settings(&settings_path);
             let configs = load_configs_from_file(&configs_path);
             info!(
@@ -143,6 +145,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             configs::get_access_key,
+            i18n::get_system_language,
             configs::set_access_key,
             configs::get_selected_profile,
             configs::set_selected_profile,

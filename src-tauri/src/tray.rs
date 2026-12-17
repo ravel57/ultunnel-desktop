@@ -18,6 +18,8 @@ use tauri::tray::TrayIconBuilder;
 use tracing::info;
 use tracing::warn;
 
+use crate::i18n::is_ru;
+use crate::i18n::tr;
 use crate::state::APP_HANDLE;
 use crate::state::AppState;
 use crate::state::EXITING;
@@ -67,21 +69,29 @@ fn shorten(s: &str, max: usize) -> String {
 fn status_text(v: &TrayView) -> String {
     let profile = v.selected.as_deref().map(|p| shorten(p, 32)).unwrap_or_default();
     if v.reconnecting {
-        "↻ Переподключение…".to_string()
+        tr("↻ Переподключение…", "↻ Reconnecting…").to_string()
     } else if v.running {
-        format!("● Подключено: {profile}")
+        if is_ru() {
+            format!("● Подключено: {profile}")
+        } else {
+            format!("● Connected: {profile}")
+        }
     } else {
-        "○ Отключено".to_string()
+        tr("○ Отключено", "○ Disconnected").to_string()
     }
 }
 
 fn build_menu(app: &AppHandle, v: &TrayView) -> tauri::Result<Menu<Wry>> {
     let status = MenuItem::with_id(app, "status", status_text(v), false, None::<&str>)?;
-    let toggle_text = if v.running || v.reconnecting { "Отключить" } else { "Подключить" };
+    let toggle_text = if v.running || v.reconnecting {
+        tr("Отключить", "Disconnect")
+    } else {
+        tr("Подключить", "Connect")
+    };
     let can_toggle = v.running || v.reconnecting || v.selected.is_some() || (v.auto_best && !v.profiles.is_empty());
     let toggle = MenuItem::with_id(app, "toggle", toggle_text, can_toggle, None::<&str>)?;
 
-    let auto_best = CheckMenuItem::with_id(app, "auto_best", "Автовыбор лучшего", !v.profiles.is_empty(), v.auto_best, None::<&str>)?;
+    let auto_best = CheckMenuItem::with_id(app, "auto_best", tr("Автовыбор лучшего", "Auto-select best"), !v.profiles.is_empty(), v.auto_best, None::<&str>)?;
     let mut profile_items: Vec<CheckMenuItem<Wry>> = Vec::new();
     for (i, name) in v.profiles.iter().take(MAX_TRAY_PROFILES).enumerate() {
         profile_items.push(CheckMenuItem::with_id(
@@ -101,10 +111,10 @@ fn build_menu(app: &AppHandle, v: &TrayView) -> tauri::Result<Menu<Wry>> {
     for item in &profile_items {
         server_items.push(item);
     }
-    let servers = Submenu::with_items(app, "Сервер", !v.profiles.is_empty(), &server_items)?;
+    let servers = Submenu::with_items(app, tr("Сервер", "Server"), !v.profiles.is_empty(), &server_items)?;
 
-    let show = MenuItem::with_id(app, "show", "Показать/Скрыть окно", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", tr("Показать/Скрыть окно", "Show/Hide window"), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr("Выход", "Quit"), true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     Menu::with_items(app, &[&status, &sep1, &toggle, &servers, &sep2, &show, &quit])
@@ -228,7 +238,7 @@ fn on_menu_event(app: &AppHandle, id: &str) {
 
 pub(crate) fn create_tray(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle();
-    let initial = Menu::with_items(handle, &[&MenuItem::with_id(handle, "show", "Показать/Скрыть окно", true, None::<&str>)?])?;
+    let initial = Menu::with_items(handle, &[&MenuItem::with_id(handle, "show", tr("Показать/Скрыть окно", "Show/Hide window"), true, None::<&str>)?])?;
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("ULtunnel")
         .menu(&initial)

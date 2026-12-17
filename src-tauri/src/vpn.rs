@@ -194,16 +194,16 @@ async fn stop_core_if_alive(app: &AppHandle) {
 pub(crate) async fn connect(app: &AppHandle, origin: Origin) -> Result<String, String> {
     let state = app_state(app);
     if PROFILE_CHECKING.load(Ordering::SeqCst) {
-        return Err("Идёт проверка серверов, подождите".into());
+        return Err(crate::i18n::tr("Идёт проверка серверов, подождите", "Server check is in progress, please wait").into());
     }
     if state.singbox_starting.load(Ordering::SeqCst) {
-        return Err("Запуск VPN уже выполняется, подождите".into());
+        return Err(crate::i18n::tr("Запуск VPN уже выполняется, подождите", "VPN is already starting, please wait").into());
     }
 
     let (settings, configs) = snapshot(&state);
     let candidates = connect_candidates(&settings, &configs);
     if candidates.is_empty() {
-        return Err("Не выбран конфиг".into());
+        return Err(crate::i18n::tr("Не выбран конфиг", "No config selected").into());
     }
     USER_WANTS_RUNNING.store(true, Ordering::SeqCst);
     info!(
@@ -214,7 +214,7 @@ pub(crate) async fn connect(app: &AppHandle, origin: Origin) -> Result<String, S
     let mut last_err = String::new();
     for (i, name) in candidates.iter().take(MAX_CONNECT_CANDIDATES).enumerate() {
         if !USER_WANTS_RUNNING.load(Ordering::SeqCst) {
-            return Err("Подключение отменено".into());
+            return Err(crate::i18n::tr("Подключение отменено", "Connection cancelled").into());
         }
         if settings.auto_best_server {
             select_profile_internal(&state, name);
@@ -228,13 +228,30 @@ pub(crate) async fn connect(app: &AppHandle, origin: Origin) -> Result<String, S
                     // пользователь нажал «Отключить», пока шёл запуск
                     stop_core_if_alive(app).await;
                     emit_status(app, None);
-                    return Err("Подключение отменено".into());
+                    return Err(crate::i18n::tr("Подключение отменено", "Connection cancelled").into());
                 }
                 emit_status(app, None);
                 if i > 0 {
-                    notify(app, "Выбран другой сервер", &format!("Подключено к «{name}»: предыдущие серверы не ответили"));
+                    notify(
+                        app,
+                        crate::i18n::tr("Выбран другой сервер", "Switched server"),
+                        &if crate::i18n::is_ru() {
+                            format!("Подключено к «{name}»: предыдущие серверы не ответили")
+                        } else {
+                            format!("Connected to \"{name}\": previous servers did not respond")
+                        },
+                    );
                 } else {
-                    notify_user_action(app, origin, "VPN подключён", &format!("Сервер: {name}"));
+                    notify_user_action(
+                        app,
+                        origin,
+                        crate::i18n::tr("VPN подключён", "VPN connected"),
+                        &if crate::i18n::is_ru() {
+                            format!("Сервер: {name}")
+                        } else {
+                            format!("Server: {name}")
+                        },
+                    );
                 }
                 return Ok(name.clone());
             }
@@ -250,7 +267,7 @@ pub(crate) async fn connect(app: &AppHandle, origin: Origin) -> Result<String, S
 
     USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
     emit_status(app, Some(last_err.clone()));
-    notify_user_action(app, origin, "Не удалось подключиться", first_line(&last_err));
+    notify_user_action(app, origin, crate::i18n::tr("Не удалось подключиться", "Failed to connect"), first_line(&last_err));
     Err(last_err)
 }
 
@@ -259,7 +276,7 @@ pub(crate) async fn disconnect(app: &AppHandle, origin: Origin) -> Result<(), St
     let r = singbox_stop_platform(app.clone(), app.state()).await;
     emit_status(app, r.as_ref().err().cloned());
     if r.is_ok() {
-        notify_user_action(app, origin, "VPN отключён", "Трафик идёт напрямую");
+        notify_user_action(app, origin, crate::i18n::tr("VPN отключён", "VPN disconnected"), crate::i18n::tr("Трафик идёт напрямую", "Traffic goes direct"));
     }
     r
 }
@@ -308,7 +325,7 @@ pub async fn vpn_select_profile(app: AppHandle, profile: String) -> Result<bool,
             || state.singbox_starting.load(Ordering::SeqCst)
     };
     if busy() {
-        return Err("Дождитесь окончания подключения или проверки профилей".into());
+        return Err(crate::i18n::tr("Дождитесь окончания подключения или проверки профилей", "Wait for connection or profile check to finish").into());
     }
     if state.settings.lock().unwrap().selected_config.as_deref() == Some(profile.as_str()) {
         return Ok(true);
@@ -316,8 +333,12 @@ pub async fn vpn_select_profile(app: AppHandle, profile: String) -> Result<bool,
     if state.running.load(Ordering::Relaxed) {
         let dialog = app
             .dialog()
-            .message(format!("VPN переподключится с профилем «{profile}»."))
-            .title("Сменить профиль VPN?")
+            .message(if crate::i18n::is_ru() {
+                format!("VPN переподключится с профилем «{profile}».")
+            } else {
+                format!("VPN will reconnect with profile \"{profile}\".")
+            })
+            .title(crate::i18n::tr("Сменить профиль VPN?", "Switch VPN profile?"))
             .buttons(MessageDialogButtons::YesNo);
         let confirmed = tauri::async_runtime::spawn_blocking(move || dialog.blocking_show())
             .await
@@ -327,10 +348,10 @@ pub async fn vpn_select_profile(app: AppHandle, profile: String) -> Result<bool,
         }
     }
     if busy() {
-        return Err("Дождитесь окончания подключения или проверки профилей".into());
+        return Err(crate::i18n::tr("Дождитесь окончания подключения или проверки профилей", "Wait for connection or profile check to finish").into());
     }
     if !state.configs.lock().unwrap().iter().any(|config| config.name == profile) {
-        return Err("Профиль больше недоступен".into());
+        return Err(crate::i18n::tr("Профиль больше недоступен", "Profile is no longer available").into());
     }
     let auto_best = state.settings.lock().unwrap().auto_best_server;
     if auto_best {
@@ -356,6 +377,7 @@ pub fn set_app_options(state: SharedState, options: AppOptions) -> Result<(), St
     {
         let mut s = state.settings.lock().unwrap();
         s.apply_app_options(&options);
+        crate::i18n::set_language(&s.language);
         info!("Изменены настройки приложения: {:?}", s.app_options());
         s.save(&state.settings_path)?;
     }
@@ -410,11 +432,11 @@ pub(crate) fn on_core_crashed(message: String) {
     };
     let auto = app_state(app).settings.lock().unwrap().auto_reconnect;
     if auto && USER_WANTS_RUNNING.load(Ordering::SeqCst) {
-        trigger_reconnect("Ядро VPN неожиданно остановилось".into(), false);
+        trigger_reconnect(crate::i18n::tr("Ядро VPN неожиданно остановилось", "VPN core stopped unexpectedly").into(), false);
     } else {
         USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
         emit_status(app, Some(message.clone()));
-        notify(app, "VPN отключён", first_line(&message));
+        notify(app, crate::i18n::tr("VPN отключён", "VPN disconnected"), first_line(&message));
     }
 }
 
@@ -440,8 +462,20 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
     let _guard = ResetOnDrop(&RECONNECTING);
     let state = app_state(&app);
     warn!("Автопереподключение: {}", reason);
-    emit_status(&app, Some(format!("{reason}. Переподключение…")));
-    notify(&app, "Соединение потеряно", &format!("{reason}. Переподключаемся…"));
+    emit_status(&app, Some(if crate::i18n::is_ru() {
+        format!("{reason}. Переподключение…")
+    } else {
+        format!("{reason}. Reconnecting…")
+    }));
+    notify(
+        &app,
+        crate::i18n::tr("Соединение потеряно", "Connection lost"),
+        &if crate::i18n::is_ru() {
+            format!("{reason}. Переподключаемся…")
+        } else {
+            format!("{reason}. Reconnecting…")
+        },
+    );
 
     let original = state.settings.lock().unwrap().selected_config.clone();
     let mut tried: Vec<String> = original.iter().cloned().collect();
@@ -494,7 +528,15 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
                 info!("Автопереподключение удалось (профиль {:?})", profile);
                 drop(_guard);
                 emit_status(&app, None);
-                notify(&app, "Соединение восстановлено", &format!("Сервер: {profile}"));
+                notify(
+                    &app,
+                    crate::i18n::tr("Соединение восстановлено", "Connection restored"),
+                    &if crate::i18n::is_ru() {
+                        format!("Сервер: {profile}")
+                    } else {
+                        format!("Server: {profile}")
+                    },
+                );
                 return;
             }
             Err(e) => {
@@ -507,10 +549,14 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
 
     USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
     drop(_guard);
-    let msg = format!("Не удалось переподключиться: {}", first_line(&last_err));
+    let msg = if crate::i18n::is_ru() {
+        format!("Не удалось переподключиться: {}", first_line(&last_err))
+    } else {
+        format!("Failed to reconnect: {}", first_line(&last_err))
+    };
     error!("{}", msg);
     emit_status(&app, Some(msg.clone()));
-    notify(&app, "VPN отключён", &msg);
+    notify(&app, crate::i18n::tr("VPN отключён", "VPN disconnected"), &msg);
 }
 
 async fn try_reconnect_profile(app: &AppHandle, replacement: Option<&ProxyConfig>) -> Result<(), String> {
@@ -539,10 +585,14 @@ async fn try_reconnect_profile(app: &AppHandle, replacement: Option<&ProxyConfig
     let speed = speed?;
     info!("Автопереподключение: скорость загрузки {speed:.2} Мбит/с");
     if speed < 1.0 {
-        return Err(format!("Скорость загрузки {speed:.2} Мбит/с ниже 1 Мбит/с"));
+        return Err(if crate::i18n::is_ru() {
+            format!("Скорость загрузки {speed:.2} Мбит/с ниже 1 Мбит/с")
+        } else {
+            format!("Download speed {speed:.2} Mbps is below 1 Mbps")
+        });
     }
     if !USER_WANTS_RUNNING.load(Ordering::SeqCst) {
-        return Err("Переподключение отменено".into());
+        return Err(crate::i18n::tr("Переподключение отменено", "Reconnection cancelled").into());
     }
     singbox_start_platform(app.clone(), app.state()).await
 }
@@ -604,9 +654,13 @@ pub(crate) fn on_proxy_down() {
     }
     let auto = app_state(app).settings.lock().unwrap().auto_reconnect;
     if auto {
-        trigger_reconnect("Сервер перестал отвечать".into(), true);
+        trigger_reconnect(crate::i18n::tr("Сервер перестал отвечать", "Server stopped responding").into(), true);
     } else {
-        notify(app, "Сервер не отвечает", "Проверьте соединение или выберите другой сервер");
+        notify(
+            app,
+            crate::i18n::tr("Сервер не отвечает", "Server not responding"),
+            crate::i18n::tr("Проверьте соединение или выберите другой сервер", "Check your connection or select another server"),
+        );
     }
 }
 
