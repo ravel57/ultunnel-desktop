@@ -3204,6 +3204,7 @@ input[type="checkbox"] {
 }
 
 .metaFlag {
+	font-family: "Apple Color Emoji", "Twemoji Country Flags", "Noto Color Emoji", "Segoe UI Emoji", sans-serif;
 	font-size: 15px;
 	line-height: 1;
 }
