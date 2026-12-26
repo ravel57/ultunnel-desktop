@@ -157,6 +157,27 @@ pub fn set_autostart_enabled(state: SharedState, app: AppHandle, enabled: bool) 
     s.save(&state.settings_path)
 }
 
+/// При старте на Windows актуализирует путь автозапуска на текущий `current_exe()`:
+/// важно при переходе со старой portable-сборки на NSIS-установку, чтобы Windows
+/// запускала новую установленную копию, а не старый portable-файл.
+pub(crate) fn sync_autostart_on_startup(app: &AppHandle, desired_enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if !desired_enabled {
+            return;
+        }
+        if let Err(e) = app.autolaunch().enable() {
+            warn!("Не удалось актуализировать путь автозапуска при старте: {}", e);
+        } else {
+            info!("Путь автозапуска актуализирован на текущий исполняемый файл");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, desired_enabled);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 pub(crate) fn macos_find_app_bundle() -> Result<PathBuf, String> {

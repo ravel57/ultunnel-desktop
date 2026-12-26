@@ -44,6 +44,8 @@ use crate::state::SharedState;
 pub(crate) static USER_WANTS_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Идёт цикл автопереподключения.
 pub(crate) static RECONNECTING: AtomicBool = AtomicBool::new(false);
+/// Запланировано или выполняется автоподключение при старте приложения.
+static LAUNCH_CONNECTING: AtomicBool = AtomicBool::new(false);
 
 /// Теги (proxy, direct) текущего конфига для проверки здоровья соединения.
 static HEALTH_TAGS: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
@@ -77,6 +79,7 @@ pub struct VpnStatus {
     pub running: bool,
     pub connected_since_ms: Option<u64>,
     pub reconnecting: bool,
+    pub starting: bool,
     pub profile: Option<String>,
     /// Ошибка или пояснение (например, причина переподключения).
     pub message: Option<String>,
@@ -84,10 +87,14 @@ pub struct VpnStatus {
 
 pub(crate) fn current_status(state: &AppState, message: Option<String>) -> VpnStatus {
     let (running, connected_since_ms) = state.connection_state();
+    let starting = !running
+        && (state.singbox_starting.load(Ordering::SeqCst)
+            || LAUNCH_CONNECTING.load(Ordering::SeqCst));
     VpnStatus {
         running,
         connected_since_ms,
         reconnecting: RECONNECTING.load(Ordering::SeqCst),
+        starting,
         profile: state.settings.lock().unwrap().selected_config.clone(),
         message,
     }
@@ -730,18 +737,24 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
         (s.connect_on_launch, resume)
     };
     if connect_on_launch || resume {
-        let app = app.clone();
-        let state = state.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            if state.running.load(Ordering::Relaxed) {
-                return;
-            }
-            info!("Подключение при запуске приложения (после обновления: {})", resume);
-            if let Err(e) = connect(&app, Origin::Launch).await {
-                warn!("Подключение при запуске не удалось: {}", first_line(&e));
-            }
-        });
+        let (s, c) = snapshot(&state);
+        if !state.running.load(Ordering::Relaxed) && !connect_candidates(&s, &c).is_empty() {
+            LAUNCH_CONNECTING.store(true, Ordering::SeqCst);
+            emit_status(&app, None);
+            let app = app.clone();
+            let state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if !state.running.load(Ordering::Relaxed) {
+                    info!("Подключение при запуске приложения (после обновления: {})", resume);
+                    if let Err(e) = connect(&app, Origin::Launch).await {
+                        warn!("Подключение при запуске не удалось: {}", first_line(&e));
+                    }
+                }
+                LAUNCH_CONNECTING.store(false, Ordering::SeqCst);
+                emit_status(&app, None);
+            });
+        }
     }
 
     spawn_subscription_updater(app, state);

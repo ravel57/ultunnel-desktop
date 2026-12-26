@@ -13,6 +13,8 @@ mod paths;
 mod settings;
 #[cfg(target_os = "windows")]
 mod single_instance_win;
+#[cfg(target_os = "windows")]
+mod windows_service;
 mod singbox;
 mod state;
 mod system_proxy;
@@ -51,6 +53,14 @@ fn get_platform() -> &'static str {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Windows: режим фоновой службы (`ultunnel-desktop.exe --service`), запускаемой SCM.
+    // Должен перехватываться до single-instance мьютекса и инициализации Tauri/WebView2.
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|a| a == "--service") {
+        windows_service::run_service();
+        return;
+    }
+
     // Windows: гарантированный единственный экземпляр до инициализации Tauri/WebView2.
     // Если приложение уже запущено, будим существующее окно и немедленно завершаемся.
     #[cfg(target_os = "windows")]
@@ -91,7 +101,7 @@ pub fn run() {
     }
 
     let app = builder
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle();
             // Однократный перенос настроек и профилей из старой папки `ru.ravel.ultunnel-macos`
             // до создания логгера и загрузки config.json.
@@ -126,6 +136,7 @@ pub fn run() {
 
             let settings = LocalSettings::load(&settings_path);
             i18n::set_language(&settings.language);
+            autostart::sync_autostart_on_startup(&handle, settings.autostart_enabled);
             let configs_path = configs_path_from_settings(&settings_path);
             let configs = load_configs_from_file(&configs_path);
             info!(
@@ -229,7 +240,7 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
-    app.run(|app_handle, event| match event {
+    app.run(move |app_handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen {
             has_visible_windows: false,

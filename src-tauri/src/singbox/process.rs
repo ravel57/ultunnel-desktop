@@ -297,6 +297,23 @@ pub fn singbox_start_admin(app: AppHandle, cfg_path: String) -> Result<(), Strin
 
     #[cfg(target_os = "windows")]
     {
+        let extra_args = singbox_extra_args(&app);
+        match crate::windows_service::service_start_singbox(&cfg_path, &extra_args) {
+            Ok(pid) => {
+                info!(
+                    "Служба {} запустила sing-box (pid={})",
+                    crate::windows_service::SERVICE_NAME,
+                    pid
+                );
+                return Ok(());
+            }
+            Err(crate::windows_service::ServiceError::Failed(e)) => {
+                error!("Служба {} не смогла запустить sing-box: {}", crate::windows_service::SERVICE_NAME, e);
+                return Err(e);
+            }
+            Err(crate::windows_service::ServiceError::Unavailable(_)) => {}
+        }
+
         let exe_dir = std::env::current_exe()
             .map_err(|e| e.to_string())?
             .parent()
@@ -308,8 +325,31 @@ pub fn singbox_start_admin(app: AppHandle, cfg_path: String) -> Result<(), Strin
             error!("{}", msg);
             return Err(msg);
         }
+
+        if crate::windows_service::is_process_elevated() {
+            info!(
+                "Запуск sing-box напрямую (процесс уже с правами администратора): bin={}, config={}",
+                singbox.display(),
+                cfg_path
+            );
+            let mut cmd = Command::new(&singbox);
+            cmd.arg("run")
+                .arg("-c")
+                .arg(&cfg_path)
+                .args(&extra_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn().map_err(|e| {
+                error!("Не удалось запустить sing-box напрямую: {}", e);
+                e.to_string()
+            })?;
+            return Ok(());
+        }
+
         info!(
-            "Запуск sing-box с правами администратора: bin={}, config={}",
+            "Запуск sing-box с правами администратора (runas): bin={}, config={}",
             singbox.display(),
             cfg_path
         );
@@ -317,7 +357,7 @@ pub fn singbox_start_admin(app: AppHandle, cfg_path: String) -> Result<(), Strin
             .arg("run")
             .arg("-c")
             .arg(&cfg_path)
-            .args(&singbox_extra_args(&app))
+            .args(&extra_args)
             .show(false)
             .status()
             .map_err(|e| {
@@ -337,7 +377,45 @@ pub fn singbox_stop_admin(app: AppHandle) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        info!("Остановка sing-box (taskkill /F)");
+        match crate::windows_service::service_stop_singbox() {
+            Ok(()) => {
+                info!(
+                    "sing-box остановлен через службу {}",
+                    crate::windows_service::SERVICE_NAME
+                );
+                return Ok(());
+            }
+            Err(crate::windows_service::ServiceError::Failed(e)) => {
+                warn!(
+                    "Служба {} не смогла остановить sing-box ({}), проверяем состояние процесса",
+                    crate::windows_service::SERVICE_NAME,
+                    e
+                );
+                if !is_singbox_running_windows() {
+                    return Ok(());
+                }
+            }
+            Err(crate::windows_service::ServiceError::Unavailable(_)) => {}
+        }
+
+        if crate::windows_service::is_process_elevated() {
+            info!("Остановка sing-box напрямую (taskkill /F, процесс уже с правами администратора)");
+            let status = Command::new("taskkill")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/IM", "sing-box.exe", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| {
+                    error!("taskkill для sing-box не выполнился: {}", e);
+                    e.to_string()
+                })?;
+            info!("taskkill для sing-box завершился: {}", status);
+            return Ok(());
+        }
+
+        info!("Остановка sing-box через runas (taskkill /F)");
         let status = runas::Command::new("taskkill")
             .arg("/IM")
             .arg("sing-box.exe")
@@ -599,9 +677,39 @@ pub(crate) async fn stop_singbox_before_exit(app: &tauri::AppHandle) {
     }
     #[cfg(target_os = "windows")]
     {
-        if mode.as_deref() == Some("tun") && (still_running || is_singbox_running_windows()) {
+        if still_running || is_singbox_running_windows() {
             let app_clone = app.clone();
-            let res = tokio::task::spawn_blocking(move || singbox_stop_admin(app_clone)).await;
+            let is_tun = mode.as_deref() == Some("tun");
+            let res = tokio::task::spawn_blocking(move || {
+                // Через службу UltunnelService останавливаем всегда без UAC (даже если
+                // sing-box.exe остался запущенным до старта текущего экземпляра UI).
+                match crate::windows_service::service_stop_singbox() {
+                    Ok(()) => {
+                        info!(
+                            "sing-box остановлен через службу {} при выходе",
+                            crate::windows_service::SERVICE_NAME
+                        );
+                        return Ok(());
+                    }
+                    Err(crate::windows_service::ServiceError::Failed(e)) => {
+                        warn!(
+                            "Служба {} не смогла остановить sing-box при выходе: {}",
+                            crate::windows_service::SERVICE_NAME,
+                            e
+                        );
+                        if !is_singbox_running_windows() {
+                            return Ok(());
+                        }
+                    }
+                    Err(crate::windows_service::ServiceError::Unavailable(_)) => {}
+                }
+                if is_tun {
+                    singbox_stop_admin(app_clone)
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
             if let Ok(Err(e)) = res {
                 error!("Не удалось остановить sing-box при выходе: {}", e);
             }
@@ -660,8 +768,14 @@ pub(crate) fn stop_singbox_sync_fallback(app: &tauri::AppHandle) {
     }
     #[cfg(target_os = "windows")]
     {
-        if mode.as_deref() == Some("tun") && is_singbox_running_windows() {
-            let _ = singbox_stop_admin(app.clone());
+        if is_singbox_running_windows() {
+            match crate::windows_service::service_stop_singbox() {
+                Ok(()) => {}
+                Err(_) if mode.as_deref() == Some("tun") => {
+                    let _ = singbox_stop_admin(app.clone());
+                }
+                Err(_) => {}
+            }
         }
     }
     #[cfg(target_os = "linux")]
@@ -884,8 +998,40 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
 
     #[cfg(target_os = "windows")]
     {
-        // Если от прошлого запуска остался sing-box.exe (например, в режиме прокси или после сбоя),
-        // сначала пытаемся закрыть его без UAC, и только если остался — через runas taskkill.
+        // 1) При установке с правами администратора (AllUsers) запущена служба UltunnelService:
+        //    служба сама гасит возможный старый sing-box.exe и запускает новый без запроса UAC.
+        let extra_args = singbox_extra_args(&app);
+        match crate::windows_service::service_start_singbox(&cfg_path_str, &extra_args) {
+            Ok(pid) => {
+                info!(
+                    "Служба {} запустила sing-box (pid={})",
+                    crate::windows_service::SERVICE_NAME,
+                    pid
+                );
+                if !wait_for_clash_api(5000).await {
+                    state.set_running(false);
+                    let _ = crate::windows_service::service_stop_singbox();
+                    return Err(describe_singbox_failure(
+                        &app,
+                        &state_arc,
+                        &format!("sing-box запустился, но Clash API на {} не ответил", clash_api_addr()),
+                    ));
+                }
+                state.set_running_mode(Some("tun"));
+                state.set_running(true);
+                info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
+                return Ok(());
+            }
+            Err(crate::windows_service::ServiceError::Failed(e)) => {
+                state.set_running(false);
+                error!("Служба {} не смогла запустить sing-box: {}", crate::windows_service::SERVICE_NAME, e);
+                return Err(describe_singbox_failure(&app, &state_arc, &e));
+            }
+            Err(crate::windows_service::ServiceError::Unavailable(_)) => {}
+        }
+
+        // Если служба недоступна и от прошлого запуска остался sing-box.exe (например, в режиме
+        // прокси или после сбоя), сначала гасим его без UAC, и только если остался — через admin.
         if is_singbox_running_windows() {
             warn!("Обнаружен оставшийся sing-box.exe перед запуском TUN — останавливаем его");
             kill_user_singbox_processes();
@@ -895,6 +1041,27 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
                 }
             }
         }
+
+        // 2) Если сам процесс уже запущен с правами администратора — запускаем дочерний sing-box напрямую без UAC.
+        if crate::windows_service::is_process_elevated() {
+            info!("Запуск sing-box в режиме TUN напрямую (процесс уже с правами администратора)");
+            let r = singbox_start_unprivileged(&app, &state_arc, &cfg_path_str).await;
+            match r {
+                Ok(()) => {
+                    state.set_running_mode(Some("tun"));
+                    state.set_running(true);
+                    info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
+                    return Ok(());
+                }
+                Err(e) => {
+                    state.set_running(false);
+                    error!("Запуск sing-box не удался: {}", e);
+                    return Err(describe_singbox_failure(&app, &state_arc, &e));
+                }
+            }
+        }
+
+        // 3) Fallback: установка без прав администратора, пользователь вручную включил TUN — запрашиваем UAC.
         // runas::Command::status() вызывает ShellExecuteExW и затем
         // WaitForSingleObject(hProcess, INFINITE) — то есть блокируется до тех пор,
         // пока сам sing-box.exe не завершится, а это происходит только при отключении

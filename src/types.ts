@@ -72,6 +72,7 @@ export type VpnStatus = {
 	running: boolean
 	connectedSinceMs?: number | null
 	reconnecting: boolean
+	starting?: boolean
 	profile?: string | null
 	message?: string | null
 }

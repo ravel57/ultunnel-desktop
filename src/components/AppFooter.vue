@@ -167,6 +167,7 @@ const emit = defineEmits<{
 }
 
 .vpnSpinner {
+	display: block;
 	box-sizing: border-box;
 	width: 27px;
 	height: 27px;
@@ -177,14 +178,11 @@ const emit = defineEmits<{
 }
 
 @keyframes vpn-spin {
+	from {
+		transform: rotate(0deg);
+	}
 	to {
 		transform: rotate(360deg);
-	}
-}
-
-@media (prefers-reduced-motion: reduce) {
-	.vpnSpinner {
-		animation: none;
 	}
 }
 

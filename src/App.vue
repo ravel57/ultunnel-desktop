@@ -100,8 +100,8 @@
 		:active-tab="activeTab"
 		:is-running="isRunning"
 		:vpn-active="vpnActive"
-		:vpn-busy="vpnBusy"
-		:vpn-action="vpnAction"
+		:vpn-busy="effectiveVpnBusy"
+		:vpn-action="effectiveVpnAction"
 		:vpn-button-label="vpnButtonLabel"
 		:checking-profiles="checkingProfiles"
 		:connected-since-ms="connectedSinceMs"
@@ -233,6 +233,7 @@ watch(
 
 const isRunning = ref(false)
 const vpnReconnecting = ref(false)
+const vpnStarting = ref(false)
 const vpnMessage = ref('')
 const vpnBusy = ref(false)
 const vpnAction = ref<VpnAction | null>(null)
@@ -334,9 +335,13 @@ const normalizedProxyPort = computed(() => normalizeProxyPort(appOptions.value.p
 const proxyAddress = computed(() => `127.0.0.1:${normalizedProxyPort.value}`)
 
 const vpnActive = computed(() => isRunning.value || vpnReconnecting.value)
+const effectiveVpnAction = computed<VpnAction | null>(
+	() => vpnAction.value ?? (vpnStarting.value && !isRunning.value ? 'starting' : null),
+)
+const effectiveVpnBusy = computed(() => vpnBusy.value || vpnStarting.value)
 
 const vpnButtonLabel = computed(() => {
-	if (vpnAction.value) return t(VPN_ACTION_LABEL_KEYS[vpnAction.value])
+	if (effectiveVpnAction.value) return t(VPN_ACTION_LABEL_KEYS[effectiveVpnAction.value])
 	return vpnActive.value ? t('vpnStop') : t('vpnStart')
 })
 
@@ -397,6 +402,7 @@ function applyVpnStatus(status: VpnStatus) {
 	connectedSinceMs.value = started
 	vpnClock.value = now
 	vpnReconnecting.value = status.reconnecting
+	vpnStarting.value = Boolean(status.starting) && !status.running
 	vpnMessage.value = status.reconnecting ? status.message || '' : ''
 	if (status.profile) selectedProfile.value = status.profile
 	if (!status.running && !status.reconnecting && status.message && !vpnBusy.value) {

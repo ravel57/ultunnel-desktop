@@ -29,3 +29,5 @@ LangString deleteAppData ${LANG_RUSSIAN} "Удалить данные прило
 LangString ultunnelInstallModeTop ${LANG_RUSSIAN} "Выберите режим установки ${PRODUCTNAME}:$\r$\n• В Program Files (с правами администратора) — системный VPN (TUN) по умолчанию.$\r$\n• В AppData (без прав администратора) — режим прокси по умолчанию."
 LangString ultunnelInstallModeAllUsers ${LANG_RUSSIAN} "С правами админа (Program Files) — режим VPN по умолчанию"
 LangString ultunnelInstallModeCurrentUser ${LANG_RUSSIAN} "Без прав админа (AppData) — режим прокси по умолчанию"
+
+!insertmacro ULTUNNEL_ELEVATION_SETUP
