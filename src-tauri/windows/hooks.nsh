@@ -148,7 +148,7 @@
     Pop $0
   ${EndIf}
 
-  ; При обновлении AllUsers-установки останавливаем службу до проверки запущенного exe и копирования файлов.
+  ; При обновлении AllUsers-установки сначала штатно останавливаем службу.
   ${If} $MultiUser.InstallMode == "AllUsers"
     Push $0
     nsExec::Exec '"$SYSDIR\sc.exe" stop UltunnelService'
@@ -158,6 +158,17 @@
     ${EndIf}
     Pop $0
   ${EndIf}
+
+  ; Гарантированно завершаем ultunnel-desktop.exe и sing-box.exe (включая дочерние процессы),
+  ; иначе Windows блокирует перезапись "$INSTDIR\sing-box.exe" и "$INSTDIR\libcronet.dll"
+  ; (например, если sing-box.exe был запущен старой версией, в режиме прокси или служба ещё не успела его погасить).
+  Push $0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM ${MAINBINARYNAME}.exe'
+  Pop $0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM sing-box.exe'
+  Pop $0
+  Sleep 500
+  Pop $0
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -213,6 +224,16 @@
     Pop $0
     Pop $0
   ${EndIf}
+
+  ; Гарантированно завершаем ultunnel-desktop.exe и sing-box.exe до удаления файлов из $INSTDIR.
+  Push $0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM ${MAINBINARYNAME}.exe'
+  Pop $0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM sing-box.exe'
+  Pop $0
+  Sleep 500
+  Pop $0
+
   ; Удаляем файл настроек по умолчанию до RMDir "$INSTDIR", чтобы папка удалилась чисто.
   Delete "$INSTDIR\install-defaults.json"
 !macroend
