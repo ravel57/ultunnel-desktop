@@ -32,6 +32,10 @@ pub struct AppState {
     /// Дочерний процесс sing-box, запущенный без повышения прав (режим прокси,
     /// проверка профилей или Linux при запуске от root).
     pub singbox_child: Mutex<Option<Child>>,
+    /// Windows Job Object с `KILL_ON_JOB_CLOSE`: гарантирует завершение непривилегированного
+    /// `sing-box.exe` ядром ОС даже при аварийном падении или снятии задачи в Диспетчере задач.
+    #[cfg(target_os = "windows")]
+    pub singbox_job: Mutex<Option<crate::singbox::process::WinJobObject>>,
     /// Режим, в котором запущено текущее ядро ("proxy" или "tun"), чтобы при
     /// остановке/переключении режима корректно завершать процесс нужным способом.
     pub running_mode: Mutex<Option<String>>,

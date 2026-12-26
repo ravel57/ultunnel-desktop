@@ -39,6 +39,7 @@ use crate::logging::log_startup_info;
 use crate::settings::LocalSettings;
 use crate::singbox::diagnostics::spawn_singbox_watchdog;
 use crate::singbox::process::stop_singbox_before_exit;
+use crate::singbox::process::stop_singbox_sync_fallback;
 use crate::state::APP_HANDLE;
 use crate::state::AppState;
 use crate::state::EXITING;
@@ -148,6 +149,8 @@ pub fn run() {
                 running: AtomicBool::new(false),
                 connected_since_ms: Mutex::new(None),
                 singbox_child: Mutex::new(None),
+                #[cfg(target_os = "windows")]
+                singbox_job: Mutex::new(None),
                 running_mode: Mutex::new(None),
                 log_guard: Mutex::new(log_guard),
                 singbox_log_offset: AtomicU64::new(0),
@@ -160,6 +163,8 @@ pub fn run() {
             spawn_singbox_watchdog(state.clone());
             vpn::spawn_background_tasks(handle.clone(), state.clone());
             updater::spawn_update_loop(handle.clone(), state.clone());
+            #[cfg(unix)]
+            spawn_unix_signal_handler(handle.clone());
             tray::refresh_tray();
             info!("Инициализация приложения завершена");
             Ok(())
@@ -240,12 +245,15 @@ pub fn run() {
             api.prevent_exit();
             let app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                stop_singbox_before_exit(&app);
+                stop_singbox_before_exit(&app).await;
                 info!("Приложение завершает работу");
                 app.exit(0);
             });
         }
         tauri::RunEvent::Exit => {
+            // Страховка на случай, если выход миновал ExitRequested (например, системное
+            // завершение сеанса или выход из updater): гарантированно гасим sing-box.
+            stop_singbox_sync_fallback(app_handle);
             #[cfg(target_os = "windows")]
             win_single_instance.shutdown();
         }
@@ -259,4 +267,36 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+/// Перехватывает SIGTERM и SIGINT на macOS/Linux (выход из системы, остановка из терминала/IDE),
+/// чтобы приложение завершилось штатно через `ExitRequested` и остановило `sing-box`.
+#[cfg(unix)]
+fn spawn_unix_signal_handler(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+
+        let wait_term = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let wait_int = async {
+            if let Some(ref mut s) = sigint {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        tokio::select! {
+            _ = wait_term => info!("Получен сигнал SIGTERM — штатное завершение приложения"),
+            _ = wait_int => info!("Получен сигнал SIGINT — штатное завершение приложения"),
+        }
+        app.exit(0);
+    });
 }

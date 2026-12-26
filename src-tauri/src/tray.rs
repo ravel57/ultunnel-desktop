@@ -22,7 +22,6 @@ use crate::i18n::is_ru;
 use crate::i18n::tr;
 use crate::state::APP_HANDLE;
 use crate::state::AppState;
-use crate::state::EXITING;
 use crate::vpn::Origin;
 use crate::vpn::RECONNECTING;
 use crate::vpn::USER_WANTS_RUNNING;
@@ -210,7 +209,8 @@ fn on_menu_event(app: &AppHandle, id: &str) {
         "show" => toggle_window(app),
         "quit" => {
             info!("Трей: запрошен выход из приложения");
-            EXITING.store(true, Ordering::SeqCst);
+            // Не выставляем EXITING заранее: обработчик RunEvent::ExitRequested сам
+            // перехватит выход, остановит sing-box и затем завершит приложение.
             app.exit(0);
         }
         "toggle" => {

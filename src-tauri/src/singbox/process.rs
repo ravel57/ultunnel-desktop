@@ -1,13 +1,15 @@
 //! Запуск и остановка процесса sing-box на каждой платформе, ожидание Clash API.
 
 #[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
-#[cfg(target_os = "windows")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -37,12 +39,118 @@ use crate::singbox::CREATE_NO_WINDOW;
 use crate::singbox::config::write_singbox_config;
 use crate::singbox::diagnostics::begin_singbox_run;
 use crate::singbox::diagnostics::describe_singbox_failure;
-#[cfg(target_os = "macos")]
 use crate::singbox::diagnostics::first_line;
 use crate::singbox::diagnostics::singbox_extra_args;
+use crate::singbox::diagnostics::singbox_pids;
 use crate::singbox::singbox_exe_path;
 use crate::state::AppState;
 use crate::state::SharedState;
+
+/// Защита от повторного запуска остановки sing-box между `ExitRequested` и `Exit`.
+static SHUTDOWN_COMPLETED: AtomicBool = AtomicBool::new(false);
+
+/// Windows Job Object с флагом `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Пока хэндл хранится в `AppState`, привязанному процессу `sing-box.exe` разрешено работать;
+/// при его закрытии (явном сбросе или смерти процесса `ultunnel-desktop.exe`) ядро Windows
+/// мгновенно и гарантированно завершает дочерний `sing-box.exe`.
+#[cfg(target_os = "windows")]
+pub(crate) struct WinJobObject(usize);
+
+#[cfg(target_os = "windows")]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                win_job::CloseHandle(self.0 as *mut core::ffi::c_void);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_job {
+    use core::ffi::c_void;
+    use super::WinJobObject;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_info_class: u32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        pub(super) fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) fn attach_kill_on_close(process_handle: *mut c_void) -> Option<WinJobObject> {
+        unsafe {
+            let job = CreateJobObjectW(core::ptr::null_mut(), core::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, process_handle) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(WinJobObject(job as usize))
+        }
+    }
+}
 
 #[tauri::command]
 pub fn get_state(state: SharedState) -> bool {
@@ -245,6 +353,100 @@ pub fn singbox_stop_admin(app: AppHandle) -> Result<(), String> {
     }
 }
 
+/// Завершает конкретный дочерний процесс `Child` (сначала SIGTERM, затем SIGKILL на Unix).
+fn terminate_child(mut child: Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        info!("Процесс sing-box (pid={}) завершён", pid);
+    }
+    #[cfg(windows)]
+    {
+        if let Err(e) = child.kill() {
+            warn!("Не удалось завершить sing-box (pid={}): {}", pid, e);
+        }
+        let _ = child.wait();
+        info!("Процесс sing-box (pid={}) завершён", pid);
+    }
+}
+
+/// Завершает все процессы `sing-box`, принадлежащие текущему пользователю (без прав администратора).
+/// Процессы, запущенные от root / администратора (TUN), остаются нетронутыми (`EPERM` / Access Denied).
+pub(crate) fn kill_user_singbox_processes() {
+    #[cfg(unix)]
+    {
+        let pids = singbox_pids();
+        if pids.is_empty() {
+            return;
+        }
+        let mut signalled: Vec<u32> = Vec::new();
+        for pid in pids {
+            let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if rc == 0 {
+                signalled.push(pid);
+            }
+        }
+        if signalled.is_empty() {
+            return;
+        }
+        info!("Отправлен SIGTERM пользовательским процессам sing-box: {:?}", signalled);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            let alive = singbox_pids();
+            if signalled.iter().all(|p| !alive.contains(p)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let alive = singbox_pids();
+        for pid in signalled {
+            if alive.contains(&pid) {
+                warn!("sing-box (pid={}) не завершился по SIGTERM — отправляем SIGKILL", pid);
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+        // Небольшая пауза, чтобы ОС освободила сокеты (127.0.0.1:5613 и т.п.)
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < kill_deadline {
+            if singbox_pids().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if is_singbox_running_windows() {
+            let _ = Command::new("taskkill")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/IM", "sing-box.exe", "/F"])
+                .output();
+            let deadline = Instant::now() + Duration::from_millis(1000);
+            while Instant::now() < deadline && is_singbox_running_windows() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 /// Запуск sing-box от имени текущего пользователя (без прав администратора):
 /// используется в режиме прокси на macOS/Windows/Linux, при проверке профилей,
 /// а также на Linux при работе под root.
@@ -253,8 +455,9 @@ pub(crate) async fn singbox_start_unprivileged(
     state: &Arc<AppState>,
     cfg_path: &str,
 ) -> Result<(), String> {
-    // Если прежний дочерний процесс ещё жив — останавливаем перед новым запуском.
-    if state.has_unprivileged_child() {
+    // Если прежний дочерний процесс или осиротевший пользовательский sing-box ещё жив —
+    // останавливаем перед новым запуском, чтобы не ловить `bind: address already in use`.
+    if state.has_unprivileged_child() || !singbox_pids().is_empty() {
         singbox_stop_unprivileged(state);
     }
 
@@ -279,6 +482,18 @@ pub(crate) async fn singbox_start_unprivileged(
         .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                // Гарантируем, что при аварийном завершении (включая SIGKILL) родительского
+                // приложения ядро Linux само отправит SIGTERM дочернему sing-box.
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+    }
 
     let child = cmd.spawn().map_err(|e| {
         let msg = format!("Не удалось запустить sing-box: {e}");
@@ -286,6 +501,16 @@ pub(crate) async fn singbox_start_unprivileged(
         msg
     })?;
     info!("sing-box (без прав администратора) запущен, pid={}", child.id());
+
+    #[cfg(target_os = "windows")]
+    {
+        let job = win_job::attach_kill_on_close(child.as_raw_handle());
+        if job.is_none() {
+            warn!("Не удалось привязать sing-box.exe к Windows Job Object (KILL_ON_JOB_CLOSE)");
+        }
+        *state.singbox_job.lock().unwrap() = job;
+    }
+
     *state.singbox_child.lock().unwrap() = Some(child);
 
     if !wait_for_clash_api_with_child(5000, state).await {
@@ -300,48 +525,21 @@ pub(crate) async fn singbox_start_unprivileged(
     Ok(())
 }
 
-/// Остановка дочернего sing-box, запущенного без прав администратора.
+/// Остановка дочернего sing-box, запущенного без прав администратора,
+/// плюс зачистка возможных осиротевших пользовательских процессов sing-box.
 pub(crate) fn singbox_stop_unprivileged(state: &Arc<AppState>) {
-    if let Some(mut child) = state.singbox_child.lock().unwrap().take() {
-        let pid = child.id();
-        #[cfg(unix)]
-        {
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    exited = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if !exited {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            info!("Процесс sing-box (pid={}) завершён", pid);
-        }
-        #[cfg(windows)]
-        {
-            if let Err(e) = child.kill() {
-                warn!("Не удалось завершить sing-box (pid={}): {}", pid, e);
-            }
-            let _ = child.wait();
-            info!("Процесс sing-box (pid={}) завершён", pid);
-        }
-    } else {
-        #[cfg(target_os = "windows")]
-        if is_singbox_running_windows() {
-            // Завершаем оставшийся непривилегированный sing-box.exe без UAC.
-            let _ = Command::new("taskkill")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["/IM", "sing-box.exe", "/F"])
-                .output();
-        }
+    if let Some(child) = state.singbox_child.lock().unwrap().take() {
+        terminate_child(child);
     }
+    #[cfg(target_os = "windows")]
+    {
+        // Сброс Job Object гарантированно добивает привязанный процесс, если он ещё жив.
+        *state.singbox_job.lock().unwrap() = None;
+    }
+    if !singbox_pids().is_empty() {
+        kill_user_singbox_processes();
+    }
+    state.clear_profile_socks_ports();
     state.set_running(false);
 }
 
@@ -360,53 +558,121 @@ fn unprivileged_child_exited(state: &Arc<AppState>) -> bool {
     }
 }
 
-pub(crate) fn stop_singbox_before_exit(app: &tauri::AppHandle) {
+/// Асинхронная остановка `sing-box` и восстановление системного прокси перед выходом из приложения.
+/// Работает на macOS, Windows и Linux без вызова `block_on` внутри Tokio runtime.
+pub(crate) async fn stop_singbox_before_exit(app: &tauri::AppHandle) {
+    crate::vpn::USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
+    crate::singbox::speed_test::CANCELLED.store(true, Ordering::Relaxed);
     crate::system_proxy::disable(app);
 
-    let (mode, has_child) = if let Some(state) = app.try_state::<Arc<AppState>>() {
-        state.set_running(false);
-        (state.take_running_mode(), state.has_unprivileged_child())
+    let (mode, state_opt) = if let Some(state) = app.try_state::<Arc<AppState>>() {
+        let state_arc = state.inner().clone();
+        state_arc.clear_profile_socks_ports();
+        state_arc.set_running(false);
+        (state_arc.take_running_mode(), Some(state_arc))
     } else {
-        (None, false)
+        (None, None)
     };
 
-    // Если ядро работало без прав администратора (режим прокси) — останавливаем напрямую,
-    // не вызывая helper/UAC/pkexec при выходе из приложения.
-    if has_child || mode.as_deref() == Some("proxy") {
-        if let Some(state) = app.try_state::<Arc<AppState>>() {
-            singbox_stop_unprivileged(&state);
-        }
-        return;
+    // 1) Всегда сначала гасим дочерний и любые пользовательские процессы sing-box
+    //    (режим прокси, проверка профилей, осиротевшие экземпляры) — без запроса прав админа.
+    if let Some(state_arc) = state_opt {
+        let _ = tokio::task::spawn_blocking(move || {
+            singbox_stop_unprivileged(&state_arc);
+        })
+        .await;
+    } else {
+        let _ = tokio::task::spawn_blocking(kill_user_singbox_processes).await;
     }
 
-    // Если TUN не запускался — при выходе не запрашиваем права администратора зря.
-    if mode.as_deref() != Some("tun") {
-        return;
-    }
+    // 2) Если после пользовательской остановки всё ещё жив привилегированный sing-box (TUN),
+    //    завершаем его платформенным способом.
+    let still_running = !singbox_pids().is_empty();
 
     #[cfg(target_os = "macos")]
     {
-        if let Err(e) = tauri::async_runtime::block_on(singbox_stop_root(app.clone())) {
-            error!("Не удалось остановить sing-box при выходе: {}", e);
+        if mode.as_deref() == Some("tun") || still_running {
+            if let Err(e) = singbox_stop_root(app.clone()).await {
+                error!("Не удалось остановить sing-box при выходе: {}", e);
+            }
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if is_singbox_running_windows() {
-            if let Err(e) = singbox_stop_admin(app.clone()) {
+        if mode.as_deref() == Some("tun") && (still_running || is_singbox_running_windows()) {
+            let app_clone = app.clone();
+            let res = tokio::task::spawn_blocking(move || singbox_stop_admin(app_clone)).await;
+            if let Ok(Err(e)) = res {
                 error!("Не удалось остановить sing-box при выходе: {}", e);
             }
         }
     }
     #[cfg(target_os = "linux")]
     {
-        if crate::linux::is_root() {
-            if let Some(state) = app.try_state::<Arc<AppState>>() {
-                singbox_stop_unprivileged(&state);
+        if still_running && (crate::linux::is_root() || mode.as_deref() == Some("tun")) {
+            let res = tokio::task::spawn_blocking(|| {
+                if crate::linux::is_root() {
+                    kill_user_singbox_processes();
+                    Ok(())
+                } else {
+                    crate::linux::stop_singbox_tun_pkexec()
+                }
+            })
+            .await;
+            if let Ok(Err(e)) = res {
+                error!("Не удалось остановить sing-box при выходе: {}", e);
             }
-        } else if let Err(e) = crate::linux::stop_singbox_tun_pkexec() {
-            error!("Не удалось остановить sing-box при выходе: {}", e);
         }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
+    {
+        let _ = (mode, still_running);
+    }
+
+    SHUTDOWN_COMPLETED.store(true, Ordering::SeqCst);
+}
+
+/// Синхронная страховка в `RunEvent::Exit`: срабатывает только если выход миновал `ExitRequested`.
+pub(crate) fn stop_singbox_sync_fallback(app: &tauri::AppHandle) {
+    if SHUTDOWN_COMPLETED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    info!("Аварийная очистка sing-box в RunEvent::Exit");
+    crate::vpn::USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
+    crate::system_proxy::disable(app);
+
+    let mode = if let Some(state) = app.try_state::<Arc<AppState>>() {
+        let m = state.take_running_mode();
+        singbox_stop_unprivileged(state.inner());
+        m
+    } else {
+        kill_user_singbox_processes();
+        None
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        if mode.as_deref() == Some("tun") || !singbox_pids().is_empty() {
+            if let Err(e) = macos_smjobbless::helper_stop_singbox(HELPER_LABEL) {
+                warn!("Helper stop в RunEvent::Exit завершился с ошибкой: {}", e);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if mode.as_deref() == Some("tun") && is_singbox_running_windows() {
+            let _ = singbox_stop_admin(app.clone());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !singbox_pids().is_empty() && mode.as_deref() == Some("tun") && !crate::linux::is_root() {
+            let _ = crate::linux::stop_singbox_tun_pkexec();
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
+    {
+        let _ = mode;
     }
 }
 
@@ -476,12 +742,12 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
     }
     let _start_guard = StartGuard(&state.singbox_starting);
 
-    // уже запущено — считаем успехом
+    // уже запущено — считаем успехом только если само приложение считает VPN активным;
+    // иначе это осиротевший sing-box.exe от прошлого запуска, его нужно остановить ниже.
     #[cfg(target_os = "windows")]
     {
-        if is_singbox_running_windows() {
+        if state.running.load(Ordering::Relaxed) && is_singbox_running_windows() {
             info!("Запуск VPN пропущен: sing-box уже запущен");
-            state.set_running(true);
             return Ok(());
         }
     }
@@ -537,6 +803,17 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
     }
 
     if settings.is_proxy_mode() {
+        // Перед запуском в режиме прокси убираем осиротевший sing-box (в т.ч. от прошлого TUN-сеанса
+        // на macOS, если helper уже установлен), чтобы порт 5613 / proxy_port не был занят.
+        #[cfg(target_os = "macos")]
+        if !singbox_pids().is_empty() {
+            kill_user_singbox_processes();
+            if !singbox_pids().is_empty() && install_helper_if_needed().is_ok() {
+                if let Err(e) = stop_stale_singbox_macos().await {
+                    warn!("Не удалось остановить прежний привилегированный sing-box перед запуском прокси: {}", e);
+                }
+            }
+        }
         let r = singbox_start_unprivileged(&app, &state_arc, &cfg_path_str).await;
         match r {
             Ok(()) => {
@@ -607,6 +884,17 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
 
     #[cfg(target_os = "windows")]
     {
+        // Если от прошлого запуска остался sing-box.exe (например, в режиме прокси или после сбоя),
+        // сначала пытаемся закрыть его без UAC, и только если остался — через runas taskkill.
+        if is_singbox_running_windows() {
+            warn!("Обнаружен оставшийся sing-box.exe перед запуском TUN — останавливаем его");
+            kill_user_singbox_processes();
+            if is_singbox_running_windows() {
+                if let Err(e) = singbox_stop_admin(app.clone()) {
+                    warn!("Не удалось остановить прежний sing-box.exe перед запуском TUN: {}", e);
+                }
+            }
+        }
         // runas::Command::status() вызывает ShellExecuteExW и затем
         // WaitForSingleObject(hProcess, INFINITE) — то есть блокируется до тех пор,
         // пока сам sing-box.exe не завершится, а это происходит только при отключении
@@ -668,6 +956,13 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             return r;
         }
         let bin = singbox_exe_path(&app).ok_or("Бинарник sing-box не найден")?;
+        if !singbox_pids().is_empty() {
+            warn!("Обнаружен оставшийся sing-box перед запуском TUN (Linux) — останавливаем его");
+            kill_user_singbox_processes();
+            if !singbox_pids().is_empty() {
+                let _ = crate::linux::stop_singbox_tun_pkexec();
+            }
+        }
         crate::linux::start_singbox_tun_pkexec(&bin, &cfg_path_str, &singbox_extra_args(&app))?;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -729,6 +1024,10 @@ pub async fn singbox_stop_platform(
 
     let r = if has_child || active_mode.as_deref() == Some("proxy") {
         singbox_stop_unprivileged(state.inner());
+        #[cfg(target_os = "macos")]
+        if !singbox_pids().is_empty() && install_helper_if_needed().is_ok() {
+            let _ = stop_stale_singbox_macos().await;
+        }
         Ok(())
     } else {
         #[cfg(target_os = "macos")]
@@ -737,6 +1036,9 @@ pub async fn singbox_stop_platform(
         }
         #[cfg(target_os = "windows")]
         {
+            // Сначала пробуем завершить без UAC (на случай непривилегированного процесса),
+            // и только если процесс остался жив (запущен под админом в TUN) — вызываем runas taskkill.
+            kill_user_singbox_processes();
             if is_singbox_running_windows() {
                 singbox_stop_admin(app)
             } else {
@@ -799,27 +1101,44 @@ async fn clash_api_running_version() -> Option<String> {
 /// поэтому stop вызывается несколько раз.
 #[cfg(target_os = "macos")]
 pub(crate) async fn stop_stale_singbox_macos() -> Result<(), String> {
-    let Some(version) = clash_api_running_version().await else {
+    // Проверяем РЕАЛЬНЫЕ процессы sing-box, а не только текущий порт Clash API:
+    // при повторном запуске pick_clash_api_port() выбирает свободный порт (например 19091),
+    // тогда как старый sing-box может держать 19090 и SOCKS5 5613.
+    let stale_pids = singbox_pids();
+    let stale_version = clash_api_running_version().await;
+    if stale_pids.is_empty() && stale_version.is_none() {
         return Ok(());
-    };
+    }
     warn!(
-        "Clash API уже отвечает (версия ядра: {}) — работает оставшийся процесс sing-box, останавливаем его",
-        version
+        "Обнаружен оставшийся процесс sing-box (pids={:?}, clash_api={:?}) — останавливаем его",
+        stale_pids, stale_version
     );
+
+    // 1) Сначала пробуем завершить пользовательские процессы напрямую (без helper).
+    kill_user_singbox_processes();
+    if singbox_pids().is_empty() && clash_api_running_version().await.is_none() {
+        info!("Оставшийся пользовательский процесс sing-box остановлен");
+        return Ok(());
+    }
+
+    // 2) Оставшиеся процессы запущены от root — останавливаем через helper.
     for attempt in 1..=3 {
         if let Err(e) = macos_smjobbless::helper_stop_singbox(HELPER_LABEL) {
             warn!("Остановка оставшегося sing-box (попытка {}): {}", attempt, e);
         }
         for _ in 0..15 {
-            if clash_api_running_version().await.is_none() {
+            if singbox_pids().is_empty() && clash_api_running_version().await.is_none() {
                 info!("Оставшийся процесс sing-box остановлен (попытка {})", attempt);
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    error!("Не удалось остановить оставшийся процесс sing-box: Clash API всё ещё отвечает");
-    Err("Не удалось остановить ранее запущенный sing-box (порт 9090 занят). Перезапустите компьютер или завершите процесс sing-box вручную".into())
+    error!(
+        "Не удалось остановить оставшийся процесс sing-box: pids={:?}",
+        singbox_pids()
+    );
+    Err("Не удалось остановить ранее запущенный sing-box (порты заняты). Перезапустите компьютер или завершите процесс sing-box вручную".into())
 }
 
 pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
@@ -888,4 +1207,29 @@ async fn wait_for_clash_api_inner(timeout_ms: u64, watch_child: Option<&Arc<AppS
         last_problem
     );
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminate_child;
+    use std::process::{Command, Stdio};
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_child_stops_and_reaps_process() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as i32;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+        terminate_child(child);
+
+        // После terminate_child процесс завершён и убран через wait() (не зомби).
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
 }
