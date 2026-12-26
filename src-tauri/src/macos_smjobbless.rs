@@ -29,6 +29,10 @@ extern "C" {
 		uid: i32,
 		error_out: *mut *mut i8,
 	) -> i32;
+
+	fn smappservice_is_available() -> i32;
+	fn smappservice_status() -> i32;
+	fn smappservice_set_enabled(enabled: i32, error_out: *mut *mut i8) -> i32;
 }
 
 fn take_err(ptr: *mut i8) -> Option<String> {
@@ -159,5 +163,56 @@ pub fn helper_set_autostart(label: &str, enabled: bool, app_path: &Path, uid: i3
 		let msg = take_err(err).unwrap_or_else(|| "helper setAutostart failed (no error)".to_string());
 		tracing::error!("Helper: setAutostart({}) вернул ошибку: {}", enabled, msg);
 		Err(msg)
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmAppServiceStatus {
+	Unavailable,
+	NotRegistered,
+	Enabled,
+	RequiresApproval,
+	NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmAppServiceApplyOutcome {
+	Applied,
+	RequiresApproval,
+}
+
+pub fn smappservice_available() -> bool {
+	unsafe { smappservice_is_available() != 0 }
+}
+
+pub fn smappservice_current_status() -> SmAppServiceStatus {
+	match unsafe { smappservice_status() } {
+		0 => SmAppServiceStatus::NotRegistered,
+		1 => SmAppServiceStatus::Enabled,
+		2 => SmAppServiceStatus::RequiresApproval,
+		3 => SmAppServiceStatus::NotFound,
+		_ => SmAppServiceStatus::Unavailable,
+	}
+}
+
+pub fn smappservice_set_autostart(enabled: bool) -> Result<SmAppServiceApplyOutcome, String> {
+	let mut err: *mut i8 = core::ptr::null_mut();
+	let rc = unsafe { smappservice_set_enabled(if enabled { 1 } else { 0 }, &mut err) };
+	match rc {
+		1 => {
+			let _ = take_err(err);
+			tracing::info!("SMAppService: автозапуск {}", if enabled { "включён" } else { "выключен" });
+			Ok(SmAppServiceApplyOutcome::Applied)
+		}
+		2 => {
+			let _ = take_err(err);
+			tracing::warn!("SMAppService: требуется подтверждение пользователя в System Settings -> Login Items");
+			Ok(SmAppServiceApplyOutcome::RequiresApproval)
+		}
+		_ => {
+			let msg = take_err(err).unwrap_or_else(|| "SMAppService failed (no error)".to_string());
+			tracing::warn!("SMAppService: set_enabled({}) вернул ошибку: {}", enabled, msg);
+			Err(msg)
+		}
 	}
 }

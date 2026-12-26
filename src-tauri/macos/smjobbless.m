@@ -370,3 +370,108 @@ int smhelper_set_autostart(const char *label_c,
     }, error_out);
   }
 }
+
+// ===== SMAppService Login Item (macOS 13+) =====
+// Использует системный API SMAppService.mainAppService вместо записи plist в ~/Library/LaunchAgents:
+// не зависит от прав на ~/Library/LaunchAgents (которая могла быть создана от root старым helper'ом),
+// не требует AppleScript/Automation и отображает приложение с его иконкой в System Settings -> Login Items.
+
+int smappservice_is_available(void) {
+  @autoreleasepool {
+    if (@available(macOS 13.0, *)) {
+      NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+      if (bundlePath && [bundlePath hasSuffix:@".app"]) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+}
+
+// Коды статуса:
+// -1 = недоступно (< macOS 13 или запуск не из .app)
+//  0 = NotRegistered
+//  1 = Enabled
+//  2 = RequiresApproval
+//  3 = NotFound
+int smappservice_status(void) {
+  @autoreleasepool {
+    if (@available(macOS 13.0, *)) {
+      NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+      if (!bundlePath || ![bundlePath hasSuffix:@".app"]) {
+        return -1;
+      }
+      SMAppServiceStatus st = [SMAppService mainAppService].status;
+      switch (st) {
+        case SMAppServiceStatusNotRegistered: return 0;
+        case SMAppServiceStatusEnabled: return 1;
+        case SMAppServiceStatusRequiresApproval: return 2;
+        case SMAppServiceStatusNotFound: return 3;
+        default: return 3;
+      }
+    }
+    return -1;
+  }
+}
+
+// Возвращает:
+//  1 = успешно (включено или выключено)
+//  2 = зарегистрировано, но требуется подтверждение пользователя в System Settings -> Login Items
+//  0 = ошибка (описание в error_out)
+int smappservice_set_enabled(int enabled, char **error_out) {
+  @autoreleasepool {
+    if (@available(macOS 13.0, *)) {
+      NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+      if (!bundlePath || ![bundlePath hasSuffix:@".app"]) {
+        if (error_out) *error_out = dupCString(@"SMAppService requires running inside a .app bundle");
+        return 0;
+      }
+      SMAppService *svc = [SMAppService mainAppService];
+      NSError *err = nil;
+
+      if (enabled) {
+        if (svc.status == SMAppServiceStatusEnabled) {
+          return 1;
+        }
+        BOOL ok = [svc registerAndReturnError:&err];
+        SMAppServiceStatus st = svc.status;
+        if (ok || st == SMAppServiceStatusEnabled) {
+          return 1;
+        }
+        if (st == SMAppServiceStatusRequiresApproval) {
+          return 2;
+        }
+        if (error_out) {
+          NSString *msg = err ? [NSString stringWithFormat:@"%@ (domain=%@, code=%ld)",
+                                           err.localizedDescription ?: @"register failed",
+                                           err.domain ?: @"",
+                                           (long)err.code]
+                              : @"SMAppService registerAndReturnError failed";
+          *error_out = dupCString(msg);
+        }
+        return 0;
+      } else {
+        SMAppServiceStatus st = svc.status;
+        if (st == SMAppServiceStatusNotRegistered || st == SMAppServiceStatusNotFound) {
+          return 1;
+        }
+        BOOL ok = [svc unregisterAndReturnError:&err];
+        st = svc.status;
+        if (ok || st == SMAppServiceStatusNotRegistered || st == SMAppServiceStatusNotFound) {
+          return 1;
+        }
+        if (error_out) {
+          NSString *msg = err ? [NSString stringWithFormat:@"%@ (domain=%@, code=%ld)",
+                                           err.localizedDescription ?: @"unregister failed",
+                                           err.domain ?: @"",
+                                           (long)err.code]
+                              : @"SMAppService unregisterAndReturnError failed";
+          *error_out = dupCString(msg);
+        }
+        return 0;
+      }
+    }
+    if (error_out) *error_out = dupCString(@"SMAppService requires macOS 13.0 or later");
+    return 0;
+  }
+}

@@ -422,6 +422,10 @@ final class Helper: NSObject, UltunnelPrivilegedHelperProtocol {
             let plistPath = "\(launchAgentsDir)/\(label).plist"
 
             try FileManager.default.createDirectory(atPath: launchAgentsDir, withIntermediateDirectories: true)
+            // Helper работает от root: гарантируем, что папка ~/Library/LaunchAgents
+            // принадлежит пользователю, иначе пользовательские приложения ловят EACCES.
+            _ = try? runCapture("/usr/sbin/chown", ["\(uid):staff", launchAgentsDir])
+            _ = try? runCapture("/bin/chmod", ["755", launchAgentsDir])
 
             // Проверьте имя бинаря внутри .app (может отличаться!)
             let appExec = "\(appPath)/Contents/MacOS/ultunnel-desktop"
