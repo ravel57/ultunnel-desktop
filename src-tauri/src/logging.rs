@@ -6,7 +6,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use tauri::AppHandle;
-use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 use tracing::error;
 use tracing::info;
@@ -91,7 +90,7 @@ pub(crate) fn log_startup_info(app: &AppHandle) {
         Ok(exe) => info!("Исполняемый файл: {}", exe.display()),
         Err(e) => warn!("Не удалось определить путь к исполняемому файлу: {}", e),
     }
-    match app.path().app_data_dir() {
+    match crate::paths::app_data_dir(app) {
         Ok(dir) => info!("Папка данных приложения: {}", dir.display()),
         Err(e) => warn!("Не удалось определить папку данных: {}", e),
     }
@@ -103,7 +102,7 @@ pub(crate) fn log_startup_info(app: &AppHandle) {
 }
 
 pub(crate) fn app_log_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir = crate::paths::app_data_dir(app)?;
     let logs_dir = dir.join("logs");
     fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
     Ok(logs_dir.join("app.log"))

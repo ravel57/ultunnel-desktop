@@ -1,7 +1,22 @@
 {
+  "identifier": "ru.ravel.ultunnel",
   "bundle": {
+    "targets": ["nsis"],
     "resources": {
       "bin/libcronet.dll": "libcronet.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "languages": ["Russian", "English"],
+        "displayLanguageSelector": false,
+        "installerHooks": "./windows/hooks.nsh",
+        "customLanguageFiles": {
+          "Russian": "./windows/languages/Russian.nsh",
+          "English": "./windows/languages/English.nsh"
+        },
+        "startMenuFolder": "ULtunnel"
+      }
     }
   }
 }

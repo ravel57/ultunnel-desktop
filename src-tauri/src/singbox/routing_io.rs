@@ -29,6 +29,9 @@ pub(crate) fn export_routing_value(s: &LocalSettings) -> Value {
         "bypassLan": s.bypass_lan,
         "socks5Inbound": s.socks5_inbound,
         "dnsServers": s.dns_servers,
+        "connectionMode": crate::settings::normalize_connection_mode(&s.connection_mode),
+        "proxyPort": s.effective_proxy_port(),
+        "systemProxy": s.system_proxy,
         "macosProcessTunnelEnabled": s.macos_process_tunnel_enabled,
         "macosTunneledProcesses": s.macos_tunneled_processes,
     })
@@ -61,6 +64,20 @@ pub(crate) fn apply_routing_import(s: &mut LocalSettings, v: &Value) -> Result<(
     }
     if let Some(b) = flag("socks5Inbound") {
         next.socks5_inbound = b?;
+    }
+    if let Some(mode) = v.get("connectionMode") {
+        let mode_str = mode.as_str().ok_or("connectionMode должен быть строкой")?;
+        next.connection_mode = crate::settings::normalize_connection_mode(mode_str);
+    }
+    if let Some(port) = v.get("proxyPort") {
+        let port_num = port
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or("proxyPort должен быть числом 1024..65535")?;
+        next.proxy_port = crate::settings::normalize_proxy_port(port_num);
+    }
+    if let Some(b) = flag("systemProxy") {
+        next.system_proxy = b?;
     }
     if let Some(b) = flag("macosProcessTunnelEnabled") {
         next.macos_process_tunnel_enabled = b?;

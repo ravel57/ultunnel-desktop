@@ -22,9 +22,9 @@ esac
 # На Windows naive (cronet) работает только через purego + libcronet.dll — эти теги
 # (with_purego, with_naive_outbound) уже есть в DEFAULT_BUILD_TAGS_WINDOWS.
 if [[ "$goos" == windows ]]; then
-	tags="$(tr -d '\r\n' < "$core_dir/release/DEFAULT_BUILD_TAGS_WINDOWS")"
+	tags="$(tr -d '\r\n' < "$core_dir/release/DEFAULT_BUILD_TAGS_WINDOWS"),with_olcrtc"
 else
-	tags="$(tr -d '\r\n' < "$core_dir/release/DEFAULT_BUILD_TAGS_OTHERS"),with_naive_outbound"
+	tags="$(tr -d '\r\n' < "$core_dir/release/DEFAULT_BUILD_TAGS_OTHERS"),with_naive_outbound,with_olcrtc"
 fi
 out="$desktop_dir/src-tauri/bin/sing-box-$triple$ext"
 mkdir -p "$desktop_dir/src-tauri/bin"
@@ -52,4 +52,4 @@ if [[ "$goos" == darwin ]] && command -v lipo >/dev/null; then
 	expected="$([[ "$goarch" == amd64 ]] && echo x86_64 || echo arm64)"
 	[[ "$actual" == "$expected" ]] || { echo "Built $out is $actual, expected $expected" >&2; exit 1; }
 fi
-printf 'Core %s (%s/%s) with Naive support: %s\nRebuild the desktop app to bundle it.\n' "$version" "$goos" "$goarch" "$out"
+printf 'Core %s (%s/%s) with Naive + olcRTC support: %s\nRebuild the desktop app to bundle it.\n' "$version" "$goos" "$goarch" "$out"

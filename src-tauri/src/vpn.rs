@@ -434,6 +434,8 @@ pub(crate) fn on_core_crashed(message: String) {
     if auto && USER_WANTS_RUNNING.load(Ordering::SeqCst) {
         trigger_reconnect(crate::i18n::tr("Ядро VPN неожиданно остановилось", "VPN core stopped unexpectedly").into(), false);
     } else {
+        crate::system_proxy::disable(app);
+        app_state(app).set_running_mode(None);
         USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
         emit_status(app, Some(message.clone()));
         notify(app, crate::i18n::tr("VPN отключён", "VPN disconnected"), first_line(&message));
@@ -548,6 +550,8 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
     }
 
     USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
+    crate::system_proxy::disable(&app);
+    state.set_running_mode(None);
     drop(_guard);
     let msg = if crate::i18n::is_ru() {
         format!("Не удалось переподключиться: {}", first_line(&last_err))
@@ -676,18 +680,39 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
             info!("sing-box уже запущен при старте приложения — считаем VPN включённым");
             state.set_running(true);
             USER_WANTS_RUNNING.store(true, Ordering::SeqCst);
-            if let Ok(dir) = app.path().app_data_dir() {
-                if let Ok(text) = std::fs::read_to_string(dir.join("singbox.json")) {
+            let mut detected_mode = "tun";
+            if let Ok(dir) = crate::paths::app_data_dir(&app) {
+                let singbox_text = std::fs::read_to_string(dir.join("singbox.json")).or_else(|_| {
+                    crate::paths::legacy_app_data_dir(&dir)
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no legacy dir"))
+                        .and_then(|legacy| std::fs::read_to_string(legacy.join("singbox.json")))
+                });
+                if let Ok(text) = singbox_text {
                     if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) {
                         if let Some(port) = crate::singbox::parse_clash_api_port_from_config(&cfg) {
                             crate::singbox::set_clash_api_port(port);
+                        }
+                        let has_tun = cfg
+                            .get("inbounds")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().any(|ib| ib.get("type").and_then(|t| t.as_str()) == Some("tun")))
+                            .unwrap_or(false);
+                        if !has_tun {
+                            detected_mode = "proxy";
                         }
                         let (proxy_tag, direct_tag) = crate::singbox::routing::health_check_tags(&cfg);
                         set_health_tags(proxy_tag, direct_tag);
                     }
                 }
             }
+            state.set_running_mode(Some(detected_mode));
         }
+    }
+
+    // Если ядро сейчас не запущено, восстанавливаем системный прокси,
+    // если он остался включённым после аварийного завершения прошлого сеанса.
+    if !state.running.load(Ordering::Relaxed) {
+        crate::system_proxy::restore_stale_if_needed(&app);
     }
 
     // скачанное в прошлый раз обновление ставим до подключения VPN

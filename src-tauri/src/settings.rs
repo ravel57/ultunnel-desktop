@@ -1,7 +1,9 @@
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 
 /// Раздельная маршрутизация (split tunneling).
 /// Важно: фактическая поддержка `process_name` зависит от платформы/ядра sing-box.
@@ -20,6 +22,11 @@ pub struct SplitRoutingSettings {
     pub bypass_domains: Vec<String>,
     #[serde(default)]
     pub proxy_domains: Vec<String>,
+
+    /// Привязка конкретного домена к имени профиля (например, `"youtube.com" -> "NL VLESS"`).
+    /// Если домена нет в карте, используется активный профиль (`proxy_outbound`).
+    #[serde(default)]
+    pub domain_profiles: BTreeMap<String, String>,
 
     // теги outbound-ов в конфиге sing-box
     #[serde(default = "default_proxy_outbound")]
@@ -40,6 +47,7 @@ impl Default for SplitRoutingSettings {
             proxy_apps: vec![],
             bypass_domains: vec![],
             proxy_domains: vec![],
+            domain_profiles: BTreeMap::new(),
             proxy_outbound: default_proxy_outbound(),
             direct_outbound: default_direct_outbound(),
         }
@@ -132,11 +140,49 @@ pub struct LocalSettings {
     /// Язык интерфейса: "system" (автоопределение), "ru" или "en".
     #[serde(default = "default_language")]
     pub language: String,
+
+    /// Режим подключения: "tun" (системный VPN, нужны права администратора)
+    /// или "proxy" (локальный HTTP/SOCKS5-прокси без прав администратора).
+    #[serde(default = "default_connection_mode")]
+    pub connection_mode: String,
+
+    /// Локальный порт HTTP/SOCKS5-прокси в режиме "proxy".
+    #[serde(default = "default_proxy_port")]
+    pub proxy_port: u16,
+
+    /// В режиме "proxy" автоматически настраивать системный прокси текущего пользователя.
+    #[serde(default = "default_system_proxy")]
+    pub system_proxy: bool,
 }
+
+pub const DEFAULT_PROXY_PORT: u16 = 10808;
 
 fn default_true() -> bool { true }
 fn default_subscription_update_hours() -> u32 { 6 }
 fn default_language() -> String { "system".to_string() }
+fn default_connection_mode() -> String { "tun".to_string() }
+fn default_proxy_port() -> u16 { DEFAULT_PROXY_PORT }
+fn default_system_proxy() -> bool {
+    // На Windows (HKCU) и Linux (GNOME/KDE) системный прокси пользователя не требует прав администратора.
+    // На macOS networksetup может запрашивать права администратора — оставляем opt-in.
+    !cfg!(target_os = "macos")
+}
+
+pub fn normalize_connection_mode(mode: &str) -> String {
+    if mode.trim().eq_ignore_ascii_case("proxy") {
+        "proxy".to_string()
+    } else {
+        "tun".to_string()
+    }
+}
+
+pub fn normalize_proxy_port(port: u16) -> u16 {
+    if port < 1024 {
+        DEFAULT_PROXY_PORT
+    } else {
+        port
+    }
+}
 
 /// Настройки приложения, которые UI меняет одним объектом.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,9 +199,23 @@ pub struct AppOptions {
     pub auto_update: bool,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default = "default_connection_mode")]
+    pub connection_mode: String,
+    #[serde(default = "default_proxy_port")]
+    pub proxy_port: u16,
+    #[serde(default = "default_system_proxy")]
+    pub system_proxy: bool,
 }
 
 impl LocalSettings {
+    pub fn is_proxy_mode(&self) -> bool {
+        normalize_connection_mode(&self.connection_mode) == "proxy"
+    }
+
+    pub fn effective_proxy_port(&self) -> u16 {
+        normalize_proxy_port(self.proxy_port)
+    }
+
     pub fn app_options(&self) -> AppOptions {
         AppOptions {
             auto_reconnect: self.auto_reconnect,
@@ -167,6 +227,9 @@ impl LocalSettings {
             bypass_lan: self.bypass_lan,
             auto_update: self.auto_update,
             language: crate::i18n::normalize_language_pref(&self.language),
+            connection_mode: normalize_connection_mode(&self.connection_mode),
+            proxy_port: self.effective_proxy_port(),
+            system_proxy: self.system_proxy,
         }
     }
 
@@ -180,6 +243,9 @@ impl LocalSettings {
         self.bypass_lan = o.bypass_lan;
         self.auto_update = o.auto_update;
         self.language = crate::i18n::normalize_language_pref(&o.language);
+        self.connection_mode = normalize_connection_mode(&o.connection_mode);
+        self.proxy_port = normalize_proxy_port(o.proxy_port);
+        self.system_proxy = o.system_proxy;
     }
 }
 
@@ -208,15 +274,80 @@ impl Default for LocalSettings {
             update_attempted_version: None,
             last_run_version: None,
             language: default_language(),
+            connection_mode: default_connection_mode(),
+            proxy_port: default_proxy_port(),
+            system_proxy: default_system_proxy(),
+        }
+    }
+}
+
+const INSTALL_DEFAULTS_FILE: &str = "install-defaults.json";
+
+/// Настройки по умолчанию, записанные Windows-установщиком рядом с исполняемым файлом
+/// (`install-defaults.json`): `tun` для установки в Program Files с правами админа,
+/// `proxy` для установки в AppData без прав админа.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct InstallDefaults {
+    #[serde(default)]
+    connection_mode: Option<String>,
+    #[serde(default)]
+    system_proxy: Option<bool>,
+}
+
+fn install_defaults_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|dir| dir.join(INSTALL_DEFAULTS_FILE))
+}
+
+fn load_install_defaults(path: Option<&Path>) -> Option<InstallDefaults> {
+    let path = path?;
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    match serde_json::from_str::<InstallDefaults>(trimmed) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            tracing::warn!("Не удалось разобрать {}: {}", path.display(), e);
+            None
         }
     }
 }
 
 impl LocalSettings {
     pub fn load(path: &Path) -> Self {
+        Self::load_with_defaults(path, install_defaults_path().as_deref())
+    }
+
+    pub(crate) fn load_with_defaults(path: &Path, defaults_path: Option<&Path>) -> Self {
+        let defaults = load_install_defaults(defaults_path);
         match fs::read_to_string(path) {
-            Ok(s) => match serde_json::from_str::<Self>(&s) {
-                Ok(v) => return v,
+            Ok(s) => match serde_json::from_str::<serde_json::Value>(&s) {
+                Ok(raw_val) => match serde_json::from_value::<Self>(raw_val.clone()) {
+                    Ok(mut v) => {
+                        if let Some(d) = defaults {
+                            let obj = raw_val.as_object();
+                            let has_mode = obj.is_some_and(|m| m.contains_key("connection_mode"));
+                            let has_sys_proxy = obj.is_some_and(|m| m.contains_key("system_proxy"));
+                            if !has_mode {
+                                if let Some(mode) = d.connection_mode {
+                                    v.connection_mode = normalize_connection_mode(&mode);
+                                }
+                            }
+                            if !has_sys_proxy {
+                                if let Some(sp) = d.system_proxy {
+                                    v.system_proxy = sp;
+                                }
+                            }
+                        }
+                        return v;
+                    }
+                    Err(e) => tracing::error!(
+                        "Не удалось разобрать настройки {}: {} — используются настройки по умолчанию",
+                        path.display(),
+                        e
+                    ),
+                },
                 Err(e) => tracing::error!(
                     "Не удалось разобрать настройки {}: {} — используются настройки по умолчанию",
                     path.display(),
@@ -229,7 +360,17 @@ impl LocalSettings {
                 e
             ),
         }
-        Self::default()
+
+        let mut v = Self::default();
+        if let Some(d) = defaults {
+            if let Some(mode) = d.connection_mode {
+                v.connection_mode = normalize_connection_mode(&mode);
+            }
+            if let Some(sp) = d.system_proxy {
+                v.system_proxy = sp;
+            }
+        }
+        v
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -266,5 +407,67 @@ mod tests {
         s.save(&path).unwrap();
         assert!(LocalSettings::load(&path).dns_servers.is_empty());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn proxy_mode_settings_normalize_and_default() {
+        let mut s = LocalSettings::default();
+        assert!(!s.is_proxy_mode());
+        assert_eq!(s.effective_proxy_port(), DEFAULT_PROXY_PORT);
+
+        let mut opts = s.app_options();
+        opts.connection_mode = "PROXY".into();
+        opts.proxy_port = 80; // ниже 1024 -> дефолт
+        opts.system_proxy = true;
+        s.apply_app_options(&opts);
+        assert!(s.is_proxy_mode());
+        assert_eq!(s.connection_mode, "proxy");
+        assert_eq!(s.effective_proxy_port(), DEFAULT_PROXY_PORT);
+        assert!(s.system_proxy);
+
+        opts.proxy_port = 10809;
+        opts.connection_mode = "invalid".into();
+        s.apply_app_options(&opts);
+        assert!(!s.is_proxy_mode());
+        assert_eq!(s.connection_mode, "tun");
+        assert_eq!(s.effective_proxy_port(), 10809);
+    }
+
+    #[test]
+    fn install_defaults_apply_on_first_run_and_legacy_config_only() {
+        let dir = std::env::temp_dir().join("ultunnel-install-defaults-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let defaults_path = dir.join("install-defaults.json");
+
+        // 1. Первая установка в AppData без прав админа -> proxy + system_proxy=true
+        fs::write(&defaults_path, r#"{"connection_mode":"proxy","system_proxy":true}"#).unwrap();
+        let fresh_proxy = LocalSettings::load_with_defaults(&cfg_path, Some(&defaults_path));
+        assert!(fresh_proxy.is_proxy_mode());
+        assert!(fresh_proxy.system_proxy);
+
+        // 2. Первая установка в Program Files с правами админа -> tun
+        fs::write(&defaults_path, r#"{"connection_mode":"tun"}"#).unwrap();
+        let fresh_tun = LocalSettings::load_with_defaults(&cfg_path, Some(&defaults_path));
+        assert!(!fresh_tun.is_proxy_mode());
+
+        // 3. Обновление со старого config.json без connection_mode -> берёт режим из установщика,
+        // сохраняя остальные пользовательские настройки (access_key и т.д.)
+        fs::write(&defaults_path, r#"{"connection_mode":"proxy","system_proxy":true}"#).unwrap();
+        fs::write(&cfg_path, r#"{"access_key":"secret-123"}"#).unwrap();
+        let migrated = LocalSettings::load_with_defaults(&cfg_path, Some(&defaults_path));
+        assert_eq!(migrated.access_key, "secret-123");
+        assert!(migrated.is_proxy_mode());
+        assert!(migrated.system_proxy);
+
+        // 4. Явный выбор пользователя в config.json имеет приоритет над install-defaults.json
+        fs::write(&cfg_path, r#"{"access_key":"secret-123","connection_mode":"tun","system_proxy":false}"#).unwrap();
+        let explicit = LocalSettings::load_with_defaults(&cfg_path, Some(&defaults_path));
+        assert!(!explicit.is_proxy_mode());
+        assert!(!explicit.system_proxy);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

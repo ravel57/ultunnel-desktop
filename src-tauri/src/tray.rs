@@ -40,13 +40,20 @@ struct TrayView {
     selected: Option<String>,
     profiles: Vec<String>,
     auto_best: bool,
+    proxy_mode: bool,
+    proxy_port: u16,
 }
 
 fn view(app: &AppHandle) -> Option<TrayView> {
     let state = app.try_state::<Arc<AppState>>()?;
-    let (selected, auto_best) = {
+    let (selected, auto_best, proxy_mode, proxy_port) = {
         let s = state.settings.lock().unwrap();
-        (s.selected_config.clone(), s.auto_best_server)
+        (
+            s.selected_config.clone(),
+            s.auto_best_server,
+            s.is_proxy_mode(),
+            s.effective_proxy_port(),
+        )
     };
     let profiles: Vec<String> = state.configs.lock().unwrap().iter().map(|c| c.name.clone()).collect();
     Some(TrayView {
@@ -55,6 +62,8 @@ fn view(app: &AppHandle) -> Option<TrayView> {
         selected,
         profiles,
         auto_best,
+        proxy_mode,
+        proxy_port,
     })
 }
 
@@ -71,7 +80,13 @@ fn status_text(v: &TrayView) -> String {
     if v.reconnecting {
         tr("↻ Переподключение…", "↻ Reconnecting…").to_string()
     } else if v.running {
-        if is_ru() {
+        if v.proxy_mode {
+            if is_ru() {
+                format!("● Прокси :{}: {profile}", v.proxy_port)
+            } else {
+                format!("● Proxy :{}: {profile}", v.proxy_port)
+            }
+        } else if is_ru() {
             format!("● Подключено: {profile}")
         } else {
             format!("● Connected: {profile}")

@@ -472,18 +472,131 @@ fi
 mkdir -p "$DMG_OUT_DIR"
 DMG_OUT="${DMG_OUT:-$DMG_OUT_DIR/${APP_NAME}${DMG_ARCH_SUFFIX}.dmg}"
 
+DMG_BG_SRC="$SCRIPT_DIR/dmg-background.tiff"
+if [[ ! -f "$DMG_BG_SRC" && -f "$SCRIPT_DIR/dmg-background.png" ]]; then
+  DMG_BG_SRC="$SCRIPT_DIR/dmg-background.png"
+fi
+DMG_VOL_ICON="$ROOT/icons/icon.icns"
+
 STAGE="$(mktemp -d)"
+DMG_RW="$STAGE/${APP_NAME}-rw.dmg"
+MOUNT_DIR=""
+
+cleanup_dmg_stage() {
+  if [[ -n "$MOUNT_DIR" && -d "$MOUNT_DIR" ]]; then
+    hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null \
+      || hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null \
+      || true
+  fi
+  rm -rf "$STAGE"
+}
+trap cleanup_dmg_stage EXIT
+
 mkdir -p "$STAGE/$DMG_VOLNAME"
 ditto "$APP_PATH" "$STAGE/$DMG_VOLNAME/$APP_NAME.app"
 ln -s /Applications "$STAGE/$DMG_VOLNAME/Applications"
 
+DMG_BG_NAME=""
+if [[ -f "$DMG_BG_SRC" ]]; then
+  mkdir -p "$STAGE/$DMG_VOLNAME/.background"
+  DMG_BG_NAME="background.${DMG_BG_SRC##*.}"
+  cp "$DMG_BG_SRC" "$STAGE/$DMG_VOLNAME/.background/$DMG_BG_NAME"
+fi
+
+if [[ -f "$DMG_VOL_ICON" ]]; then
+  cp "$DMG_VOL_ICON" "$STAGE/$DMG_VOLNAME/.VolumeIcon.icns"
+fi
+
+APP_SIZE_KB="$(du -sk "$STAGE/$DMG_VOLNAME" | awk '{print $1}')"
+DMG_SIZE_MB=$(( (APP_SIZE_KB / 1024) + 64 ))
+
 hdiutil create \
   -volname "$DMG_VOLNAME" \
   -srcfolder "$STAGE/$DMG_VOLNAME" \
-  -ov -format UDZO \
-  "$DMG_OUT"
+  -fs HFS+ \
+  -fsargs "-c c=64,a=16,e=16" \
+  -format UDRW \
+  -size "${DMG_SIZE_MB}m" \
+  -ov \
+  "$DMG_RW"
 
-rm -rf "$STAGE"
+ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$DMG_RW")"
+MOUNT_DIR="$(printf '%s\n' "$ATTACH_OUT" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')"
+if [[ -z "$MOUNT_DIR" || ! -d "$MOUNT_DIR" ]]; then
+  echo "Failed to determine mounted DMG volume path" >&2
+  exit 1
+fi
+MOUNT_VOLNAME="$(basename "$MOUNT_DIR")"
+
+if command -v SetFile >/dev/null 2>&1; then
+  if [[ -f "$MOUNT_DIR/.VolumeIcon.icns" ]]; then
+    SetFile -a C "$MOUNT_DIR" || true
+    SetFile -a V "$MOUNT_DIR/.VolumeIcon.icns" || true
+  fi
+  if [[ -d "$MOUNT_DIR/.background" ]]; then
+    SetFile -a V "$MOUNT_DIR/.background" || true
+  fi
+fi
+
+if [[ "${SKIP_DMG_STYLE:-0}" != "1" && -n "$DMG_BG_NAME" ]]; then
+  echo "Applying Finder layout to DMG ($MOUNT_VOLNAME)..."
+  if ! /usr/bin/osascript - "$MOUNT_VOLNAME" "$APP_NAME.app" "$DMG_BG_NAME" <<'APPLESCRIPT'
+on run argv
+  set volName to item 1 of argv
+  set appFileName to item 2 of argv
+  set bgFileName to item 3 of argv
+
+  tell application "Finder"
+    tell disk volName
+      open
+      set current view of container window to icon view
+      set toolbar visible of container window to false
+      set statusbar visible of container window to false
+      set bounds of container window to {200, 120, 860, 548}
+      set viewOptions to the icon view options of container window
+      set arrangement of viewOptions to not arranged
+      set icon size of viewOptions to 120
+      set text size of viewOptions to 13
+      set background picture of viewOptions to file (".background:" & bgFileName)
+      set position of item appFileName of container window to {175, 198}
+      set position of item "Applications" of container window to {485, 198}
+      close
+      open
+      update without registering applications
+      delay 2
+      close
+    end tell
+  end tell
+end run
+APPLESCRIPT
+  then
+    echo "WARN: Finder AppleScript styling failed (headless session or Automation permission denied); continuing with standard DMG" >&2
+  fi
+fi
+
+# Bless & flush filesystem metadata before detaching
+chmod -Rf go-w "$MOUNT_DIR" 2>/dev/null || true
+sync
+sleep 1
+
+DETACHED=0
+for _ in 1 2 3 4 5; do
+  if hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null; then
+    DETACHED=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$DETACHED" != "1" ]]; then
+  hdiutil detach "$MOUNT_DIR" -force -quiet
+fi
+MOUNT_DIR=""
+
+rm -f "$DMG_OUT"
+hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 -o "$DMG_OUT"
+
+cleanup_dmg_stage
+trap - EXIT
 
 # Sign DMG
 /usr/bin/codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_OUT" || true

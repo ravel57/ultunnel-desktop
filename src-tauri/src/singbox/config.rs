@@ -1,5 +1,6 @@
 //! Сборка итогового конфига sing-box из профиля и настроек, платформенные патчи.
 
+use std::collections::BTreeMap;
 use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -11,11 +12,11 @@ use std::time::Instant;
 use serde_json::Value;
 use serde_json::json;
 use tauri::AppHandle;
-use tauri::Manager;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::api::ProxyConfig;
 use crate::settings::LocalSettings;
 #[cfg(target_os = "windows")]
 use crate::settings::SplitRoutingSettings;
@@ -24,10 +25,14 @@ use crate::singbox::CREATE_NO_WINDOW;
 use crate::singbox::diagnostics::prepare_singbox_log_file;
 use crate::singbox::dns::apply_dns_servers;
 use crate::singbox::profile_check::strip_ansi_escape_codes;
+use crate::singbox::routing::DEFAULT_SOCKS5_PORT;
 use crate::singbox::routing::apply_direct_domains;
 use crate::singbox::routing::apply_direct_private_ips;
 use crate::singbox::routing::apply_direct_server_ips;
+use crate::singbox::routing::apply_extra_profile_routes;
+use crate::singbox::routing::apply_proxy_mode;
 use crate::singbox::routing::apply_recovery_probe;
+use crate::singbox::routing::build_extra_profile_routes;
 use crate::singbox::routing::health_check_tags;
 use crate::singbox::routing::{blocks_ipv6, preserve_ipv6_block};
 use crate::singbox::routing::apply_socks5_inbound;
@@ -321,37 +326,79 @@ pub(crate) fn write_singbox_config(
     app: &AppHandle,
     cfg: &Value,
     settings: &LocalSettings,
+    all_configs: &[ProxyConfig],
     recovery_probe_port: Option<u16>,
-) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+) -> Result<(PathBuf, BTreeMap<String, u16>), String> {
+    let dir = crate::paths::app_data_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
     let path: PathBuf = dir.join("singbox.json");
 
     let mut v = cfg.clone();
 
+    let proxy_mode = settings.is_proxy_mode();
+    let proxy_port = settings.effective_proxy_port();
+
     normalize_primary_outbound_tag(&mut v);
     fix_transport_type_and_mode(&mut v);
 
-    #[cfg(target_os = "macos")]
-    {
-        patch_config_for_macos(&mut v);
-        patch_config_for_macos_process_rules(&mut v, settings);
+    if !proxy_mode {
+        #[cfg(target_os = "macos")]
+        {
+            patch_config_for_macos(&mut v);
+            patch_config_for_macos_process_rules(&mut v, settings);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            patch_config_for_windows(&mut v, &settings.split_routing);
+        }
+
+        ensure_auto_detect_interface(&mut v);
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        patch_config_for_windows(&mut v, &settings.split_routing);
-    }
-
-    ensure_auto_detect_interface(&mut v);
+    let socks5_active = settings.socks5_inbound && (!proxy_mode || proxy_port != DEFAULT_SOCKS5_PORT);
+    let extra_routes = if settings.split_routing.enabled || settings.socks5_inbound {
+        build_extra_profile_routes(
+            settings,
+            all_configs,
+            settings.selected_config.as_deref(),
+            settings.socks5_inbound,
+        )
+    } else {
+        Vec::new()
+    };
 
     apply_split_routing(&mut v, &settings.split_routing);
     apply_socks5_inbound(
         &mut v,
-        settings.socks5_inbound,
+        socks5_active,
         &settings.split_routing.proxy_outbound,
     );
+    apply_extra_profile_routes(
+        &mut v,
+        &extra_routes,
+        settings.split_routing.enabled,
+        &settings.split_routing.proxy_outbound,
+    );
+
+    let mut profile_socks_ports: BTreeMap<String, u16> = BTreeMap::new();
+    if settings.socks5_inbound {
+        if let Some(active) = settings.selected_config.as_ref() {
+            let active_port = if proxy_mode && proxy_port == DEFAULT_SOCKS5_PORT {
+                proxy_port
+            } else {
+                DEFAULT_SOCKS5_PORT
+            };
+            profile_socks_ports.insert(active.clone(), active_port);
+        }
+        for route in &extra_routes {
+            if let Some(port) = route.socks_port {
+                profile_socks_ports.insert(route.profile_name.clone(), port);
+            }
+        }
+    }
+
     apply_dns_servers(&mut v, &settings.dns_servers);
     // последним: правило должно стоять выше пользовательских и серверных правил на proxy
     // панель и сервер обновлений — мимо VPN: работают, даже если сервер VPN недоступен
@@ -372,6 +419,10 @@ pub(crate) fn write_singbox_config(
     if blocks_ipv6(cfg) {
         preserve_ipv6_block(&mut v);
     }
+    if proxy_mode {
+        apply_proxy_mode(&mut v, proxy_port);
+        info!("Режим прокси (без прав администратора): mixed inbound на 127.0.0.1:{}", proxy_port);
+    }
     let (proxy_tag, direct_tag) = health_check_tags(&v);
     if let Some(port) = recovery_probe_port {
         let proxy = proxy_tag.as_deref().ok_or("В профиле отсутствует прокси для проверки скорости")?;
@@ -384,13 +435,18 @@ pub(crate) fn write_singbox_config(
     }
 
     info!(
-        "Конфиг sing-box подготовлен: split_routing={} (bypass_apps={}, proxy_apps={}, bypass_domains={}, proxy_domains={}), socks5_inbound={}",
+        "Конфиг sing-box подготовлен: mode={}, proxy_port={}, split_routing={} (bypass_apps={}, proxy_apps={}, bypass_domains={}, proxy_domains={}, domain_profiles={}), extra_profiles={}, socks5_inbound={}, profile_socks_ports={:?}",
+        if proxy_mode { "proxy" } else { "tun" },
+        proxy_port,
         settings.split_routing.enabled,
         settings.split_routing.bypass_apps.len(),
         settings.split_routing.proxy_apps.len(),
         settings.split_routing.bypass_domains.len(),
         settings.split_routing.proxy_domains.len(),
-        settings.socks5_inbound
+        settings.split_routing.domain_profiles.len(),
+        extra_routes.len(),
+        settings.socks5_inbound,
+        profile_socks_ports
     );
     info!("Итоговый конфиг: {}", summarize_singbox_config(&v));
 
@@ -404,7 +460,7 @@ pub(crate) fn write_singbox_config(
     })?;
     info!("Конфиг sing-box записан: {}", path.display());
 
-    Ok(path)
+    Ok((path, profile_socks_ports))
 }
 
 /// Принудительно включает `route.auto_detect_interface = true` (перезаписывая даже

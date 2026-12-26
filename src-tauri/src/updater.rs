@@ -329,14 +329,29 @@ pub(crate) fn installer_file_name(release: &ReleaseInfo) -> Result<String, Strin
 }
 
 fn updates_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("updates"))
+    Ok(crate::paths::app_cache_dir(app)?.join("updates"))
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::fmt::Write as _;
+    use std::io::Read as _;
+
     let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", h.finalize()))
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 fn verify_file(path: &Path, release: &ReleaseInfo) -> Result<(), String> {
@@ -865,7 +880,7 @@ async fn install_file(app: &AppHandle, version: &str, file: &Path, silent: bool)
         }
         #[cfg(target_os = "macos")]
         {
-            let mount = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("update-mnt");
+            let mount = crate::paths::app_cache_dir(&app)?.join("update-mnt");
             let file = file.to_path_buf();
             tauri::async_runtime::spawn_blocking(move || mac::install_dmg(&file, &mount, !silent))
                 .await

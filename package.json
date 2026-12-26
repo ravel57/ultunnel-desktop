@@ -10,14 +10,14 @@
     "build:core": "bash scripts/build-sing-box.sh"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.9.1",
+    "@tauri-apps/api": "~2.12.5",
     "country-flag-emoji-polyfill": "^0.1.10",
-    "vue": "^3.5.24"
+    "vue": "^3.5.48"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.9.5",
-    "@vitejs/plugin-vue": "^6.0.1",
-    "vite": "^7.3.2"
+    "@tauri-apps/cli": "~2.12.6",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "vite": "^8.4.6"
   },
   "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
 }

@@ -9,9 +9,13 @@ mod linux;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_smjobbless;
+mod paths;
 mod settings;
+#[cfg(target_os = "windows")]
+mod single_instance_win;
 mod singbox;
 mod state;
+mod system_proxy;
 mod tray;
 mod updater;
 mod vpn;
@@ -24,13 +28,12 @@ use std::sync::atomic::Ordering;
 
 use tauri::Manager;
 use tauri::WindowEvent;
+#[cfg(not(target_os = "windows"))]
 use tauri_plugin_single_instance::init as single_instance_init;
 use tracing::info;
 
 use crate::configs::configs_path_from_settings;
 use crate::configs::load_configs_from_file;
-#[cfg(target_os = "linux")]
-use crate::linux::relaunch_as_root_if_needed;
 use crate::logging::init_file_logger;
 use crate::logging::log_startup_info;
 use crate::settings::LocalSettings;
@@ -40,22 +43,37 @@ use crate::state::APP_HANDLE;
 use crate::state::AppState;
 use crate::state::EXITING;
 
+#[tauri::command]
+fn get_platform() -> &'static str {
+    std::env::consts::OS
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(target_os = "linux")]
-    if let Err(e) = relaunch_as_root_if_needed() {
-        eprintln!("{e}");
-    }
+    // Windows: гарантированный единственный экземпляр до инициализации Tauri/WebView2.
+    // Если приложение уже запущено, будим существующее окно и немедленно завершаемся.
+    #[cfg(target_os = "windows")]
+    let win_single_instance = match single_instance_win::WindowsSingleInstance::acquire_or_activate() {
+        Some(guard) => Arc::new(guard),
+        None => std::process::exit(0),
+    };
+    #[cfg(target_os = "windows")]
+    let win_single_instance_setup = Arc::clone(&win_single_instance);
 
-    let mut builder = tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(single_instance_init(|app, _argv, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // По требованиям Tauri single-instance плагин регистрируется первым.
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.plugin(single_instance_init(|app, _argv, _cwd| {
             info!("Повторный запуск приложения — показываем существующее окно");
             show_main_window(app);
         }));
+    }
+    builder = builder
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init());
     #[cfg(target_os = "macos")]
     {
         builder = builder.plugin(tauri_plugin_autostart::init(
@@ -73,12 +91,19 @@ pub fn run() {
 
     let app = builder
         .setup(|app| {
+            let handle = app.handle();
+            // Однократный перенос настроек и профилей из старой папки `ru.ravel.ultunnel-macos`
+            // до создания логгера и загрузки config.json.
+            let migration_note = paths::migrate_legacy_app_data_dir(&handle);
+
             // Логгер поднимаем первым, чтобы в app.log попало всё, что происходит при старте
             // (в том числе загрузка настроек и конфигов).
-            let handle = app.handle();
             let log_guard = match init_file_logger(&handle) {
                 Ok(guard) => {
                     info!("Логгер инициализирован");
+                    if let Some(note) = migration_note {
+                        info!("{}", note);
+                    }
                     Some(guard)
                 }
                 Err(e) => {
@@ -89,10 +114,11 @@ pub fn run() {
             let _ = APP_HANDLE.set(handle.clone());
             log_startup_info(&handle);
 
+            #[cfg(target_os = "windows")]
+            win_single_instance_setup.spawn_activation_listener(handle.clone());
+
             tray::create_tray(app)?;
-            let app_data_dir = handle
-                .path()
-                .app_data_dir()
+            let app_data_dir = paths::app_data_dir(&handle)
                 .expect("cannot get app data dir");
             singbox::init_clash_api_secret(&app_data_dir);
             let settings_path = app_data_dir.join("config.json");
@@ -102,10 +128,13 @@ pub fn run() {
             let configs_path = configs_path_from_settings(&settings_path);
             let configs = load_configs_from_file(&configs_path);
             info!(
-                "Состояние загружено: профилей={}, выбран профиль={:?}, ключ доступа задан={}, split_routing={}, socks5_inbound={}, автозапуск={}",
+                "Состояние загружено: профилей={}, выбран профиль={:?}, ключ доступа задан={}, режим={}, proxy_port={}, system_proxy={}, split_routing={}, socks5_inbound={}, автозапуск={}",
                 configs.len(),
                 settings.selected_config,
                 !settings.access_key.is_empty(),
+                settings.connection_mode,
+                settings.effective_proxy_port(),
+                settings.system_proxy,
                 settings.split_routing.enabled,
                 settings.socks5_inbound,
                 settings.autostart_enabled
@@ -118,10 +147,12 @@ pub fn run() {
                 configs: Mutex::new(configs),
                 running: AtomicBool::new(false),
                 connected_since_ms: Mutex::new(None),
-                singbox: Mutex::new(None),
+                singbox_child: Mutex::new(None),
+                running_mode: Mutex::new(None),
                 log_guard: Mutex::new(log_guard),
                 singbox_log_offset: AtomicU64::new(0),
                 singbox_starting: AtomicBool::new(false),
+                profile_socks_ports: Mutex::new(std::collections::BTreeMap::new()),
             });
 
             app.manage(state.clone());
@@ -144,6 +175,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_platform,
             configs::get_access_key,
             i18n::get_system_language,
             configs::set_access_key,
@@ -160,6 +192,7 @@ pub fn run() {
             singbox::routing::list_running_apps,
             singbox::routing::get_socks5_inbound,
             singbox::routing::set_socks5_inbound,
+            singbox::routing::get_profile_socks_ports,
             singbox::dns::get_dns_servers,
             singbox::dns::set_dns_servers,
             #[cfg(target_os = "macos")]
@@ -212,14 +245,18 @@ pub fn run() {
                 app.exit(0);
             });
         }
+        tauri::RunEvent::Exit => {
+            #[cfg(target_os = "windows")]
+            win_single_instance.shutdown();
+        }
         _ => {}
     });
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
         let _ = window.unminimize();
+        let _ = window.show();
         let _ = window.set_focus();
     }
 }

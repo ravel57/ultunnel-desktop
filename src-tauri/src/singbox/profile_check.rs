@@ -23,7 +23,6 @@ use serde_json::json;
 use serde_json::Value;
 use tauri::AppHandle;
 use tauri::Emitter;
-use tauri::Manager;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -36,28 +35,17 @@ use crate::singbox::diagnostics::begin_singbox_run;
 use crate::singbox::diagnostics::describe_singbox_failure;
 use crate::singbox::diagnostics::first_line;
 use crate::singbox::diagnostics::prepare_singbox_log_file;
-use crate::singbox::diagnostics::singbox_extra_args;
 #[cfg(target_os = "windows")]
 use crate::singbox::process::is_singbox_running_windows;
-#[cfg(target_os = "windows")]
-use crate::singbox::process::singbox_start_admin;
 use crate::singbox::process::singbox_start_platform;
-use crate::singbox::process::singbox_start_root;
-#[cfg(target_os = "windows")]
-use crate::singbox::process::singbox_stop_admin;
-use crate::singbox::process::singbox_stop_root;
-use crate::singbox::process::wait_for_clash_api;
-#[cfg(target_os = "windows")]
-use crate::singbox::process::wait_singbox_running_windows;
+use crate::singbox::process::singbox_start_unprivileged;
+use crate::singbox::process::singbox_stop_platform;
+use crate::singbox::process::singbox_stop_unprivileged;
 use crate::singbox::singbox_exe_path;
 #[cfg(windows)]
 use crate::singbox::CREATE_NO_WINDOW;
 use crate::state::AppState;
 use crate::state::SharedState;
-
-#[cfg(not(target_os = "windows"))]
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-use crate::singbox::process::kill_singbox;
 
 /// Таймаут одного запроса с учётом первого handshake WireGuard/AmneziaWG.
 const PROFILE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -123,31 +111,6 @@ pub(crate) fn is_platform_running(state: &Arc<AppState>) -> bool {
     }
 }
 
-pub(crate) async fn stop_platform_for_profile_check(
-    app: AppHandle,
-    state: &Arc<AppState>,
-) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let r = singbox_stop_root(app).await;
-        state.set_running(false);
-        return r;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let r = singbox_stop_admin(app);
-        state.set_running(false);
-        return r;
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        kill_singbox(state);
-        Ok(())
-    }
-}
-
 pub(crate) fn strip_ansi_escape_codes(text: &str) -> String {
     let mut output = String::new();
     let mut chars = text.chars().peekable();
@@ -166,13 +129,13 @@ pub(crate) fn strip_ansi_escape_codes(text: &str) -> String {
     output
 }
 
-struct ProfileCheckRoute {
-    outbounds: Vec<Value>,
-    endpoints: Vec<Value>,
+pub(crate) struct ProfileCheckRoute {
+    pub(crate) outbounds: Vec<Value>,
+    pub(crate) endpoints: Vec<Value>,
 }
 
 // Keep the complete dependency graph, with a separate tag namespace per profile.
-fn extract_profile_outbound(cfg: &ProxyConfig, tag: &str) -> Result<ProfileCheckRoute, String> {
+pub(crate) fn extract_profile_outbound(cfg: &ProxyConfig, tag: &str) -> Result<ProfileCheckRoute, String> {
     let mut config = cfg.config.clone();
     fix_transport_type_and_mode(&mut config);
     let mut nodes: HashMap<String, (Value, bool)> = HashMap::new();
@@ -474,7 +437,7 @@ pub(crate) fn build_parallel_check_config(
 }
 
 pub(crate) fn write_parallel_check_config(app: &AppHandle, cfg: &Value) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir = crate::paths::app_data_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
     let path: PathBuf = dir.join("singbox-profile-check.json");
@@ -503,86 +466,15 @@ pub(crate) async fn start_singbox_for_check(
         return Err(e);
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Err(e) = singbox_start_root(cfg_path_str, Some(singbox_extra_args(&app))).await {
-            state.set_running(false);
-            error!("Проверка профилей: запуск sing-box не удался: {}", e);
-            return Err(describe_singbox_failure(
-                &app,
-                state,
-                &format!("Не удалось запустить sing-box ({})", first_line(&e)),
-            ));
-        }
-
-        if !wait_for_clash_api(5000).await {
-            state.set_running(false);
-            return Err(describe_singbox_failure(
-                &app,
-                state,
-                &format!(
-                    "sing-box запустился, но Clash API на {} не ответил",
-                    crate::singbox::clash_api_addr()
-                ),
-            ));
-        }
-
-        state.set_running(true);
-        return Ok(());
+    // Проверка профилей использует только локальные mixed-inbound'ы (без TUN),
+    // поэтому запускается без прав администратора на macOS, Windows и Linux.
+    if let Err(e) = singbox_start_unprivileged(&app, state, &cfg_path_str).await {
+        state.set_running(false);
+        error!("Проверка профилей: запуск sing-box не удался: {}", e);
+        return Err(describe_singbox_failure(&app, state, &e));
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        // singbox_start_admin блокируется (WaitForSingleObject INFINITE) до завершения
-        // самого sing-box.exe, то есть на всё время проверки профилей — поэтому не ждём
-        // его здесь напрямую, иначе start_singbox_for_check никогда не вернёт управление
-        // для запуска самих проверок. Запускаем в отдельном потоке и проверяем результат
-        // через tasklist/Clash API, как и при обычном подключении.
-        let app_for_runas = app.clone();
-        let cfg_path_for_runas = cfg_path_str.clone();
-        let runas_finished = Arc::new(AtomicBool::new(false));
-        let runas_finished_bg = runas_finished.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = singbox_start_admin(app_for_runas, cfg_path_for_runas) {
-                error!(
-                    "Проверка профилей: запуск sing-box через runas завершился с ошибкой: {}",
-                    e
-                );
-            }
-            runas_finished_bg.store(true, Ordering::SeqCst);
-        });
-
-        if !wait_singbox_running_windows(15_000, &runas_finished).await {
-            state.set_running(false);
-            return Err(describe_singbox_failure(
-                &app,
-                state,
-                "sing-box не запустился (process not found)",
-            ));
-        }
-
-        if !wait_for_clash_api(5000).await {
-            state.set_running(false);
-            return Err(describe_singbox_failure(
-                &app,
-                state,
-                &format!(
-                    "sing-box запустился, но Clash API на {} не ответил",
-                    crate::singbox::clash_api_addr()
-                ),
-            ));
-        }
-
-        state.set_running(true);
-        return Ok(());
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        let _ = app;
-        let _ = cfg_path_str;
-        Err("Проверка профилей пока поддержана только на Windows и macOS".to_string())
-    }
+    state.set_running(true);
+    Ok(())
 }
 
 /// Запрашивает IP через mixed-inbound профиля; резервный сервис использует тот же туннель.
@@ -745,15 +637,17 @@ pub async fn check_profiles(
         total, was_running, PROFILE_CHECK_TIMEOUT.as_millis()
     );
 
-    // Текущий sing-box (обычный рабочий VPN) всегда останавливаем — вместо него
-    // на время проверки поднимается отдельный инстанс со всеми профилями сразу.
-    if let Err(e) = stop_platform_for_profile_check(app.clone(), &state_arc).await {
-        warn!(
-            "Проверка профилей: не удалось остановить текущий sing-box: {}",
-            e
-        );
+    // Текущий sing-box (обычный рабочий VPN) останавливаем, только если он был запущен —
+    // вместо него на время проверки поднимается отдельный не-привилегированный инстанс.
+    if was_running {
+        if let Err(e) = singbox_stop_platform(app.clone(), state.clone()).await {
+            warn!(
+                "Проверка профилей: не удалось остановить текущий sing-box: {}",
+                e
+            );
+        }
+        sleep(Duration::from_millis(300));
     }
-    sleep(Duration::from_millis(300));
 
     for cfg in configs.iter() {
         emit_profile_check_event(
@@ -880,7 +774,7 @@ pub async fn check_profiles(
         }
     }
 
-    let _ = stop_platform_for_profile_check(app.clone(), &state_arc).await;
+    singbox_stop_unprivileged(&state_arc);
     sleep(Duration::from_millis(300));
 
     let mut restore_error = None;

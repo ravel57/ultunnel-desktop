@@ -1,5 +1,7 @@
 //! Раздельная маршрутизация, SOCKS5 inbound, список процессов для туннелирования.
 
+use std::collections::BTreeMap;
+use std::collections::HashSet;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
@@ -13,12 +15,17 @@ use sysinfo::ProcessesToUpdate;
 use sysinfo::System;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
+use crate::api::ProxyConfig;
 use crate::settings::LocalSettings;
 use crate::settings::SplitRoutingSettings;
 #[cfg(windows)]
 use crate::singbox::CREATE_NO_WINDOW;
+use crate::singbox::profile_check::extract_profile_outbound;
 use crate::state::SharedState;
+
+pub(crate) const DEFAULT_SOCKS5_PORT: u16 = 5613;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,12 +45,13 @@ pub fn get_split_routing(state: SharedState) -> SplitRoutingSettings {
 pub fn set_split_routing(state: SharedState, split: SplitRoutingSettings) -> Result<(), String> {
     let mut s = state.settings.lock().unwrap();
     info!(
-        "Изменены настройки раздельной маршрутизации: enabled={}, bypass_apps={}, proxy_apps={}, bypass_domains={}, proxy_domains={}, proxy_outbound={:?}, direct_outbound={:?}",
+        "Изменены настройки раздельной маршрутизации: enabled={}, bypass_apps={}, proxy_apps={}, bypass_domains={}, proxy_domains={}, domain_profiles={}, proxy_outbound={:?}, direct_outbound={:?}",
         split.enabled,
         split.bypass_apps.len(),
         split.proxy_apps.len(),
         split.bypass_domains.len(),
         split.proxy_domains.len(),
+        split.domain_profiles.len(),
         split.proxy_outbound,
         split.direct_outbound
     );
@@ -52,6 +60,260 @@ pub fn set_split_routing(state: SharedState, split: SplitRoutingSettings) -> Res
         error!("Не удалось сохранить настройки раздельной маршрутизации: {}", e);
         e
     })
+}
+
+#[tauri::command]
+pub fn get_profile_socks_ports(state: SharedState) -> BTreeMap<String, u16> {
+    state.profile_socks_ports_snapshot()
+}
+
+pub(crate) fn normalize_domain_token(domain: &str) -> String {
+    let d = domain.trim().trim_matches('.').to_ascii_lowercase();
+    if let Some(stripped) = d.strip_prefix("www.") {
+        stripped.to_string()
+    } else {
+        d
+    }
+}
+
+/// Дополнительный профиль, подключаемый к основному конфигу sing-box для
+/// маршрутизации отдельных доменов и/или выделенного SOCKS5-прокси браузерного плагина.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtraProfileRoute {
+    pub(crate) profile_name: String,
+    pub(crate) outbound_tag: String,
+    pub(crate) socks_inbound_tag: String,
+    pub(crate) socks_port: Option<u16>,
+    pub(crate) outbounds: Vec<Value>,
+    pub(crate) endpoints: Vec<Value>,
+    pub(crate) domains: Vec<String>,
+}
+
+/// Вычисляет дополнительные профили, которые нужны для `domain_profiles`
+/// (кроме активного профиля — он уже идёт через `"proxy"` и порт 5613).
+/// Невалидные/удалённые профили пропускаются с предупреждением в лог, чтобы
+/// одна битая запись не ломала запуск VPN.
+pub(crate) fn build_extra_profile_routes(
+    settings: &LocalSettings,
+    all_configs: &[ProxyConfig],
+    active_profile: Option<&str>,
+    allocate_socks_ports: bool,
+) -> Vec<ExtraProfileRoute> {
+    let bypass_set: HashSet<String> = settings
+        .split_routing
+        .bypass_domains
+        .iter()
+        .map(|d| normalize_domain_token(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (raw_domain, raw_profile) in &settings.split_routing.domain_profiles {
+        let domain = normalize_domain_token(raw_domain);
+        let profile = raw_profile.trim();
+        if domain.is_empty() || profile.is_empty() {
+            continue;
+        }
+        if bypass_set.contains(&domain) {
+            continue;
+        }
+        if active_profile.is_some_and(|active| active == profile) {
+            continue;
+        }
+        grouped.entry(profile.to_string()).or_default().push(domain);
+    }
+
+    if grouped.is_empty() {
+        return Vec::new();
+    }
+
+    let mut reserved_ports: HashSet<u16> = HashSet::from([DEFAULT_SOCKS5_PORT]);
+    if settings.is_proxy_mode() {
+        reserved_ports.insert(settings.effective_proxy_port());
+    }
+    let mut next_port: u16 = DEFAULT_SOCKS5_PORT + 1;
+
+    let mut routes = Vec::new();
+    for (profile_name, mut domains) in grouped {
+        domains.sort();
+        domains.dedup();
+
+        let Some(cfg) = all_configs.iter().find(|c| c.name == profile_name) else {
+            warn!(
+                "Дополнительный профиль {:?} для доменов {:?} не найден среди загруженных — пропуск",
+                profile_name, domains
+            );
+            continue;
+        };
+
+        let idx = routes.len();
+        let outbound_tag = format!("site-profile-{idx}");
+        let extracted = match extract_profile_outbound(cfg, &outbound_tag) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    "Дополнительный профиль {:?} пропущен (ошибка разбора): {}",
+                    profile_name, e
+                );
+                continue;
+            }
+        };
+
+        let socks_port = if allocate_socks_ports {
+            while reserved_ports.contains(&next_port) && next_port < u16::MAX {
+                next_port += 1;
+            }
+            if next_port < u16::MAX {
+                let p = next_port;
+                reserved_ports.insert(p);
+                next_port = next_port.saturating_add(1);
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        routes.push(ExtraProfileRoute {
+            profile_name,
+            outbound_tag,
+            socks_inbound_tag: format!("socks-profile-{idx}"),
+            socks_port,
+            outbounds: extracted.outbounds,
+            endpoints: extracted.endpoints,
+            domains,
+        });
+    }
+
+    routes
+}
+
+/// Встраивает в конфиг sing-box outbound/endpoint дополнительных профилей,
+/// правила маршрутизации по их доменам (если включён split routing) и
+/// выделенные локальные SOCKS5-inbound'ы для браузерного плагина.
+pub(crate) fn apply_extra_profile_routes(
+    cfg: &mut Value,
+    routes: &[ExtraProfileRoute],
+    split_enabled: bool,
+    default_proxy_outbound: &str,
+) {
+    if routes.is_empty() {
+        return;
+    }
+    let Some(root) = cfg.as_object_mut() else {
+        return;
+    };
+
+    // 1) Добавляем outbounds и endpoints
+    for route in routes {
+        if !route.outbounds.is_empty() {
+            let outbounds = root
+                .entry("outbounds".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = outbounds.as_array_mut() {
+                arr.extend(route.outbounds.iter().cloned());
+            }
+        }
+        if !route.endpoints.is_empty() {
+            let endpoints = root
+                .entry("endpoints".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = endpoints.as_array_mut() {
+                arr.extend(route.endpoints.iter().cloned());
+            }
+        }
+    }
+
+    // 2) Добавляем выделенные SOCKS5 inbounds для каждого доп. профиля
+    for route in routes {
+        let Some(port) = route.socks_port else {
+            continue;
+        };
+        let inbounds = root
+            .entry("inbounds".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = inbounds.as_array_mut() {
+            arr.retain(|ib| {
+                ib.get("tag").and_then(Value::as_str) != Some(route.socks_inbound_tag.as_str())
+            });
+            arr.push(json!({
+                "type": "socks",
+                "tag": route.socks_inbound_tag,
+                "listen": "127.0.0.1",
+                "listen_port": port,
+            }));
+        }
+    }
+
+    // 3) Правила маршрутизации
+    let rules = route_rules_mut(root);
+
+    // 3a) Для split routing: правила domain_suffix -> site-profile-N ставим ПЕРЕД общим правилом proxy_domains -> proxy
+    if split_enabled {
+        let proxy_out = if default_proxy_outbound.trim().is_empty() {
+            "proxy"
+        } else {
+            default_proxy_outbound
+        };
+        let insert_pos = rules
+            .iter()
+            .position(|r| {
+                r.get("domain_suffix").is_some()
+                    && r.get("outbound").and_then(Value::as_str) == Some(proxy_out)
+            })
+            .unwrap_or(rules.len());
+
+        let mut offset = 0usize;
+        for route in routes {
+            if route.domains.is_empty() {
+                continue;
+            }
+            rules.insert(
+                insert_pos + offset,
+                json!({
+                    "inbound": ["tun-in"],
+                    "domain_suffix": route.domains,
+                    "outbound": route.outbound_tag,
+                }),
+            );
+            offset += 1;
+        }
+    }
+
+    // 3b) Для SOCKS5-прокси: sniff + безусловный маршрут inbound -> site-profile-N
+    //     сразу после существующих sniff/hijack-dns правил (как у socks-in).
+    let mut socks_insert_at = 0usize;
+    for (i, r) in rules.iter().enumerate() {
+        let action = r
+            .as_object()
+            .and_then(|o| o.get("action"))
+            .and_then(Value::as_str);
+        if action == Some("sniff") || action == Some("hijack-dns") {
+            socks_insert_at = i + 1;
+        }
+    }
+    for route in routes {
+        if route.socks_port.is_none() {
+            continue;
+        }
+        rules.insert(
+            socks_insert_at,
+            json!({
+                "inbound": [route.socks_inbound_tag],
+                "action": "sniff",
+            }),
+        );
+        socks_insert_at += 1;
+        rules.insert(
+            socks_insert_at,
+            json!({
+                "inbound": [route.socks_inbound_tag],
+                "outbound": route.outbound_tag,
+            }),
+        );
+        socks_insert_at += 1;
+    }
 }
 
 pub(crate) fn push_process_name_variants(names: &mut Vec<String>, name: &str) {
@@ -904,6 +1166,130 @@ pub(crate) fn preserve_ipv6_block(config: &mut Value) {
     rules.insert(0, json!({"ip_version": 6, "action": "reject"}));
 }
 
+pub(crate) const PROXY_INBOUND_TAG: &str = "proxy-in";
+
+/// Переводит собранный конфиг sing-box в режим локального прокси (без прав администратора):
+/// - удаляет все `tun`-inbound'ы и добавляет `mixed` (HTTP + SOCKS5) на `127.0.0.1:<port>`;
+/// - переводит WireGuard/AmneziaWG endpoints в userspace (`system: false`), чтобы не требовать root;
+/// - перенаправляет правила `route.rules`, ссылавшиеся на удалённый TUN-тег, на `proxy-in`;
+/// - гарантирует правило `sniff` для `proxy-in` (для доменных правил и bypass-доменов);
+/// - убирает `route.auto_detect_interface` (без TUN петли невозможны, а сокет мониторинга не нужен);
+/// - при совпадении порта с `socks-in` (5613) убирает дублирующий listener.
+pub(crate) fn apply_proxy_mode(cfg: &mut Value, port: u16) {
+    let Some(root) = cfg.as_object_mut() else {
+        return;
+    };
+
+    let mut removed_tun_tags: Vec<String> = vec!["tun-in".to_string()];
+    if !root.get("inbounds").map(|v| v.is_array()).unwrap_or(false) {
+        root.insert("inbounds".into(), Value::Array(Vec::new()));
+    }
+    let inbounds = root
+        .get_mut("inbounds")
+        .and_then(|v| v.as_array_mut())
+        .unwrap();
+
+    inbounds.retain(|ib| {
+        let ty = ib.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        if ty == "tun" {
+            if !tag.is_empty() && !removed_tun_tags.iter().any(|t| t == tag) {
+                removed_tun_tags.push(tag.to_string());
+            }
+            return false;
+        }
+        if tag == PROXY_INBOUND_TAG {
+            return false;
+        }
+        // Если пользователь выбрал порт 5613, избегаем конфликта с browser-proxy `socks-in`
+        if tag == "socks-in"
+            && ib.get("listen_port").and_then(|v| v.as_u64()) == Some(u64::from(port))
+        {
+            return false;
+        }
+        true
+    });
+
+    inbounds.insert(
+        0,
+        json!({
+            "type": "mixed",
+            "tag": PROXY_INBOUND_TAG,
+            "listen": "127.0.0.1",
+            "listen_port": port,
+        }),
+    );
+
+    // WireGuard / AmneziaWG: userspace-режим (gVisor) работает без прав администратора.
+    if let Some(endpoints) = root.get_mut("endpoints").and_then(|v| v.as_array_mut()) {
+        for ep in endpoints.iter_mut() {
+            if ep.get("type").and_then(|v| v.as_str()) == Some("wireguard") {
+                if let Some(obj) = ep.as_object_mut() {
+                    obj.insert("system".into(), json!(false));
+                    obj.remove("name");
+                    obj.insert("listen_port".into(), json!(0));
+                }
+            }
+        }
+    }
+
+    // Переписываем ссылки на удалённый TUN-inbound в route.rules на `proxy-in`.
+    let rules = route_rules_mut(root);
+    for rule in rules.iter_mut() {
+        let Some(obj) = rule.as_object_mut() else {
+            continue;
+        };
+        match obj.get_mut("inbound") {
+            Some(Value::String(s)) => {
+                if removed_tun_tags.iter().any(|t| t == s) {
+                    *s = PROXY_INBOUND_TAG.to_string();
+                }
+            }
+            Some(Value::Array(arr)) => {
+                let mut replaced = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
+                    let mapped = match item.as_str() {
+                        Some(s) if removed_tun_tags.iter().any(|t| t == s) => {
+                            Value::String(PROXY_INBOUND_TAG.to_string())
+                        }
+                        _ => item.clone(),
+                    };
+                    if !replaced.contains(&mapped) {
+                        replaced.push(mapped);
+                    }
+                }
+                *arr = replaced;
+            }
+            _ => {}
+        }
+    }
+
+    // Убеждаемся, что для proxy-in есть правило sniff (нужно для domain_suffix и bypass).
+    let has_proxy_sniff = rules.iter().any(|r| {
+        let Some(obj) = r.as_object() else { return false };
+        if obj.get("action").and_then(|v| v.as_str()) != Some("sniff") {
+            return false;
+        }
+        match obj.get("inbound") {
+            None => true,
+            Some(Value::String(s)) => s == PROXY_INBOUND_TAG,
+            Some(Value::Array(a)) => a.iter().any(|v| v.as_str() == Some(PROXY_INBOUND_TAG)),
+            _ => false,
+        }
+    });
+    if !has_proxy_sniff {
+        let insert_at = usize::from(rules.first().is_some_and(is_ipv6_block));
+        rules.insert(
+            insert_at,
+            json!({ "inbound": [PROXY_INBOUND_TAG], "action": "sniff" }),
+        );
+    }
+
+    if let Some(route) = root.get_mut("route").and_then(|v| v.as_object_mut()) {
+        route.remove("auto_detect_interface");
+    }
+}
+
 pub(crate) fn apply_recovery_probe(cfg: &mut Value, port: u16, proxy: &str) -> Result<(), String> {
     const TAG: &str = "ultunnel-recovery-probe";
     let root = cfg.as_object_mut().ok_or("Некорректный конфиг для проверки скорости")?;
@@ -1207,5 +1593,184 @@ mod tests {
         let mut expected = vec!["84.201.147.52/32".to_string()];
         expected.extend(PRIVATE_CIDRS.iter().map(|s| s.to_string()));
         assert_eq!(cfg["inbounds"][0]["route_exclude_address"], json!(expected));
+    }
+
+    #[test]
+    fn proxy_mode_replaces_tun_with_mixed_and_rewrites_rules() {
+        let mut cfg = server_profile();
+        cfg["route"]["auto_detect_interface"] = json!(true);
+        cfg["endpoints"] = json!([{
+            "type": "wireguard",
+            "tag": "wg-ep",
+            "system": true,
+            "name": "utun9",
+            "peers": [{ "address": "1.2.3.4", "port": 51820 }]
+        }]);
+
+        apply_proxy_mode(&mut cfg, 10808);
+        // Идемпотентность
+        apply_proxy_mode(&mut cfg, 10808);
+
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 1);
+        assert_eq!(inbounds[0]["type"], "mixed");
+        assert_eq!(inbounds[0]["tag"], PROXY_INBOUND_TAG);
+        assert_eq!(inbounds[0]["listen"], "127.0.0.1");
+        assert_eq!(inbounds[0]["listen_port"], 10808);
+
+        // WireGuard переведён в userspace
+        assert_eq!(cfg["endpoints"][0]["system"], json!(false));
+        assert!(cfg["endpoints"][0].get("name").is_none());
+        assert_eq!(cfg["endpoints"][0]["listen_port"], json!(0));
+
+        // Правила переписаны с tun-in на proxy-in, auto_detect_interface убран
+        let r = rules(&cfg);
+        assert!(r.iter().all(|rule| !rule.to_string().contains("tun-in")), "{r:?}");
+        assert!(r.iter().any(|rule| rule == &json!({"inbound": [PROXY_INBOUND_TAG], "action": "sniff"})));
+        assert!(r.iter().any(|rule| rule == &json!({"inbound": [PROXY_INBOUND_TAG], "outbound": "proxy"})));
+        assert!(cfg["route"].get("auto_detect_interface").is_none());
+    }
+
+    #[test]
+    fn proxy_mode_works_with_split_routing_and_avoids_socks_port_collision() {
+        let mut cfg = server_profile();
+        let split = SplitRoutingSettings {
+            enabled: true,
+            proxy_domains: vec!["example.com".into()],
+            ..Default::default()
+        };
+        apply_split_routing(&mut cfg, &split);
+        apply_socks5_inbound(&mut cfg, true, "proxy");
+        apply_proxy_mode(&mut cfg, 5613);
+
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 1);
+        assert_eq!(inbounds[0]["tag"], PROXY_INBOUND_TAG);
+        assert_eq!(inbounds[0]["listen_port"], 5613);
+        let r = rules(&cfg);
+        assert!(r.iter().any(|rule| {
+            rule.get("domain_suffix") == Some(&json!(["example.com"]))
+                && rule.get("inbound") == Some(&json!([PROXY_INBOUND_TAG]))
+        }));
+    }
+
+    #[test]
+    fn extra_profile_routes_build_isolated_outbounds_socks_ports_and_domain_rules() {
+        let mut settings = LocalSettings::default();
+        settings.selected_config = Some("NL VLESS".into());
+        settings.socks5_inbound = true;
+        settings.split_routing.enabled = true;
+        settings.split_routing.proxy_domains = vec![
+            "example.com".into(),
+            "youtube.com".into(),
+            "github.com".into(),
+        ];
+        settings
+            .split_routing
+            .domain_profiles
+            .insert("www.YouTube.com".into(), "DE WireGuard".into());
+        settings
+            .split_routing
+            .domain_profiles
+            .insert("github.com".into(), "US Shadowsocks".into());
+        // Активный профиль не должен дублироваться как extra-профиль
+        settings
+            .split_routing
+            .domain_profiles
+            .insert("example.com".into(), "NL VLESS".into());
+        // Несуществующий профиль игнорируется без ошибки
+        settings
+            .split_routing
+            .domain_profiles
+            .insert("ghost.example".into(), "Removed Profile".into());
+
+        let all_configs = vec![
+            ProxyConfig {
+                name: "NL VLESS".into(),
+                config: server_profile(),
+                speedtest_base_url: None,
+                subscription_url: None,
+            },
+            ProxyConfig {
+                name: "DE WireGuard".into(),
+                config: json!({
+                    "endpoints": [{
+                        "type": "wireguard",
+                        "tag": "proxy",
+                        "system": true,
+                        "name": "utun3",
+                        "peers": [{ "address": "198.51.100.10", "port": 51820 }]
+                    }],
+                    "outbounds": [{ "type": "direct", "tag": "direct" }]
+                }),
+                speedtest_base_url: None,
+                subscription_url: None,
+            },
+            ProxyConfig {
+                name: "US Shadowsocks".into(),
+                config: json!({
+                    "outbounds": [
+                        { "type": "shadowsocks", "tag": "proxy", "server": "203.0.113.20", "server_port": 443, "detour": "stls" },
+                        { "type": "shadowtls", "tag": "stls", "server": "203.0.113.21", "server_port": 443 }
+                    ]
+                }),
+                speedtest_base_url: None,
+                subscription_url: None,
+            },
+        ];
+
+        // В proxy_mode порт 5614 занят основным прокси — должен выделиться 5615 и 5616
+        settings.connection_mode = "proxy".into();
+        settings.proxy_port = 5614;
+
+        let routes = build_extra_profile_routes(
+            &settings,
+            &all_configs,
+            settings.selected_config.as_deref(),
+            true,
+        );
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].profile_name, "DE WireGuard");
+        assert_eq!(routes[0].socks_port, Some(5615));
+        assert_eq!(routes[0].domains, vec!["youtube.com"]);
+        assert_eq!(routes[0].endpoints.len(), 1);
+        assert_eq!(routes[0].endpoints[0]["system"], json!(false));
+
+        assert_eq!(routes[1].profile_name, "US Shadowsocks");
+        assert_eq!(routes[1].socks_port, Some(5616));
+        assert_eq!(routes[1].domains, vec!["github.com"]);
+        assert_eq!(routes[1].outbounds.len(), 2);
+
+        let mut cfg = server_profile();
+        apply_split_routing(&mut cfg, &settings.split_routing);
+        apply_socks5_inbound(&mut cfg, true, "proxy");
+        apply_extra_profile_routes(&mut cfg, &routes, true, "proxy");
+        let (server_ips, _) = apply_direct_server_ips(&mut cfg);
+        assert_eq!(server_ips, 3); // 198.51.100.10, 203.0.113.20, 203.0.113.21
+
+        // Правила для youtube.com и github.com стоят ДО общего правила proxy_domains -> proxy
+        let r = rules(&cfg);
+        let yt_pos = r
+            .iter()
+            .position(|rule| rule.get("outbound") == Some(&json!("site-profile-0")) && rule.get("domain_suffix").is_some())
+            .expect("youtube custom profile rule missing");
+        let gh_pos = r
+            .iter()
+            .position(|rule| rule.get("outbound") == Some(&json!("site-profile-1")) && rule.get("domain_suffix").is_some())
+            .expect("github custom profile rule missing");
+        let default_pos = r
+            .iter()
+            .position(|rule| rule.get("outbound") == Some(&json!("proxy")) && rule.get("domain_suffix").is_some())
+            .expect("default proxy_domains rule missing");
+        assert!(yt_pos < default_pos);
+        assert!(gh_pos < default_pos);
+
+        // В proxy_mode правила переписываются на proxy-in, а socks-profile-* inbounds сохраняются
+        apply_proxy_mode(&mut cfg, 5614);
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        assert!(inbounds.iter().any(|ib| ib["tag"] == "proxy-in" && ib["listen_port"] == 5614));
+        assert!(inbounds.iter().any(|ib| ib["tag"] == "socks-in" && ib["listen_port"] == 5613));
+        assert!(inbounds.iter().any(|ib| ib["tag"] == "socks-profile-0" && ib["listen_port"] == 5615));
+        assert!(inbounds.iter().any(|ib| ib["tag"] == "socks-profile-1" && ib["listen_port"] == 5616));
     }
 }

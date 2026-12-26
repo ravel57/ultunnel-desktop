@@ -2,9 +2,9 @@
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::Command;
-#[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
@@ -16,8 +16,6 @@ use std::time::Instant;
 use serde::Deserialize;
 use tauri::AppHandle;
 use tauri::Manager;
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-use tauri_plugin_shell::ShellExt;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -26,6 +24,7 @@ use tracing::warn;
 use crate::helper::HELPER_LABEL;
 #[cfg(target_os = "macos")]
 use crate::helper::install_helper_if_needed;
+#[cfg(target_os = "macos")]
 use crate::helper::install_privileged_helper;
 #[cfg(target_os = "macos")]
 use crate::macos_smjobbless;
@@ -38,8 +37,10 @@ use crate::singbox::CREATE_NO_WINDOW;
 use crate::singbox::config::write_singbox_config;
 use crate::singbox::diagnostics::begin_singbox_run;
 use crate::singbox::diagnostics::describe_singbox_failure;
+#[cfg(target_os = "macos")]
 use crate::singbox::diagnostics::first_line;
 use crate::singbox::diagnostics::singbox_extra_args;
+use crate::singbox::singbox_exe_path;
 use crate::state::AppState;
 use crate::state::SharedState;
 
@@ -244,120 +245,167 @@ pub fn singbox_stop_admin(app: AppHandle) -> Result<(), String> {
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-pub(crate) async fn singbox_start(
-    app: AppHandle,
-    state: SharedState<'_>,
-    cfg_path: String,
+/// Запуск sing-box от имени текущего пользователя (без прав администратора):
+/// используется в режиме прокси на macOS/Windows/Linux, при проверке профилей,
+/// а также на Linux при работе под root.
+pub(crate) async fn singbox_start_unprivileged(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    cfg_path: &str,
 ) -> Result<(), String> {
-    {
-        let guard = state.singbox.lock().unwrap();
-        if guard.is_some() {
-            info!("sing-box уже запущен (sidecar), повторный запуск пропущен");
-            return Ok(());
-        }
+    // Если прежний дочерний процесс ещё жив — останавливаем перед новым запуском.
+    if state.has_unprivileged_child() {
+        singbox_stop_unprivileged(state);
     }
 
-    let sidecar = app.shell().sidecar("sing-box").map_err(|e| {
-        let msg = format!("Не удалось найти sidecar sing-box: {e}");
+    let bin = singbox_exe_path(app).ok_or_else(|| {
+        let msg = "Бинарник sing-box не найден".to_string();
         error!("{}", msg);
         msg
     })?;
 
-    info!("Запуск sing-box (sidecar), config={}", cfg_path);
-    let mut run_args = vec!["run".to_string(), "-c".to_string(), cfg_path.clone()];
-    run_args.extend(singbox_extra_args(&app));
-    let (mut rx, child) = sidecar
-        .args(run_args)
-        .spawn()
-        .map_err(|e| {
-            let msg = format!("Не удалось запустить sing-box: {e}");
-            error!("{}", msg);
-            msg
-        })?;
-    info!("sing-box (sidecar) запущен, pid={}", child.pid());
+    info!(
+        "Запуск sing-box без прав администратора: bin={}, config={}",
+        bin.display(),
+        cfg_path
+    );
+    let mut cmd = Command::new(&bin);
+    cmd.arg("run")
+        .arg("-c")
+        .arg(cfg_path)
+        .args(singbox_extra_args(app))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    // Вывод ядра пишем в app.log, а канал обязательно вычитываем, иначе при
-    // переполнении буфера процесс может зависнуть на записи.
-    tauri::async_runtime::spawn(async move {
-        use tauri_plugin_shell::process::CommandEvent;
-        while let Some(event) = rx.recv().await {
-            match event {
-                CommandEvent::Stdout(line) | CommandEvent::Stderr(line) => {
-                    info!(target: "sing-box", "{}", String::from_utf8_lossy(&line).trim_end());
-                }
-                CommandEvent::Error(e) => error!("Ошибка процесса sing-box: {}", e),
-                CommandEvent::Terminated(payload) => {
-                    warn!(
-                        "Процесс sing-box завершился: code={:?}, signal={:?}",
-                        payload.code, payload.signal
-                    );
-                }
-                _ => {}
-            }
-        }
-    });
+    let child = cmd.spawn().map_err(|e| {
+        let msg = format!("Не удалось запустить sing-box: {e}");
+        error!("{}", msg);
+        msg
+    })?;
+    info!("sing-box (без прав администратора) запущен, pid={}", child.id());
+    *state.singbox_child.lock().unwrap() = Some(child);
 
-    *state.singbox.lock().unwrap() = Some(child);
-
-    if !wait_for_clash_api(5000).await {
-        error!("sing-box запущен, но Clash API не ответил за 5 с — останавливаем");
-        kill_singbox(state.inner());
-        return Err("sing-box запустился, но Clash API на 127.0.0.1:9090 не ответил".into());
+    if !wait_for_clash_api_with_child(5000, state).await {
+        error!("sing-box запущен, но Clash API на {} не ответил", clash_api_addr());
+        singbox_stop_unprivileged(state);
+        return Err(format!(
+            "sing-box запустился, но Clash API на {} не ответил",
+            clash_api_addr()
+        ));
     }
 
     Ok(())
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-pub(crate) async fn singbox_stop(
-    _app: AppHandle,
-    state: SharedState<'_>,
-) -> Result<(), String> {
-    kill_singbox(state.inner());
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn kill_singbox(state: &Arc<AppState>) {
-    if let Some(child) = state.singbox.lock().unwrap().take() {
-        let pid = child.pid();
-        match child.kill() {
-            Ok(()) => info!("Процесс sing-box (pid={}) завершён", pid),
-            Err(e) => error!("Не удалось завершить процесс sing-box (pid={}): {}", pid, e),
+/// Остановка дочернего sing-box, запущенного без прав администратора.
+pub(crate) fn singbox_stop_unprivileged(state: &Arc<AppState>) {
+    if let Some(mut child) = state.singbox_child.lock().unwrap().take() {
+        let pid = child.id();
+        #[cfg(unix)]
+        {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            info!("Процесс sing-box (pid={}) завершён", pid);
+        }
+        #[cfg(windows)]
+        {
+            if let Err(e) = child.kill() {
+                warn!("Не удалось завершить sing-box (pid={}): {}", pid, e);
+            }
+            let _ = child.wait();
+            info!("Процесс sing-box (pid={}) завершён", pid);
         }
     } else {
-        info!("kill_singbox: управляемого процесса sing-box нет");
+        #[cfg(target_os = "windows")]
+        if is_singbox_running_windows() {
+            // Завершаем оставшийся непривилегированный sing-box.exe без UAC.
+            let _ = Command::new("taskkill")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/IM", "sing-box.exe", "/F"])
+                .output();
+        }
     }
     state.set_running(false);
 }
 
-pub(crate) fn stop_singbox_before_exit(app: &tauri::AppHandle) {
-    // Всегда помечаем как "не запущено" в состоянии
-    if let Some(state) = app.try_state::<Arc<AppState>>() {
-        state.set_running(false);
+fn unprivileged_child_exited(state: &Arc<AppState>) -> bool {
+    let mut guard = state.singbox_child.lock().unwrap();
+    let Some(child) = guard.as_mut() else {
+        return false;
+    };
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            warn!("Процесс sing-box завершился сразу после запуска: {}", status);
+            *guard = None;
+            true
+        }
+        _ => false,
     }
-    // macOS: у вас stop идет через osascript (потребует прав)
+}
+
+pub(crate) fn stop_singbox_before_exit(app: &tauri::AppHandle) {
+    crate::system_proxy::disable(app);
+
+    let (mode, has_child) = if let Some(state) = app.try_state::<Arc<AppState>>() {
+        state.set_running(false);
+        (state.take_running_mode(), state.has_unprivileged_child())
+    } else {
+        (None, false)
+    };
+
+    // Если ядро работало без прав администратора (режим прокси) — останавливаем напрямую,
+    // не вызывая helper/UAC/pkexec при выходе из приложения.
+    if has_child || mode.as_deref() == Some("proxy") {
+        if let Some(state) = app.try_state::<Arc<AppState>>() {
+            singbox_stop_unprivileged(&state);
+        }
+        return;
+    }
+
+    // Если TUN не запускался — при выходе не запрашиваем права администратора зря.
+    if mode.as_deref() != Some("tun") {
+        return;
+    }
+
     #[cfg(target_os = "macos")]
     {
         if let Err(e) = tauri::async_runtime::block_on(singbox_stop_root(app.clone())) {
             error!("Не удалось остановить sing-box при выходе: {}", e);
         }
-        return;
     }
-    // Windows: у вас stop идет через taskkill, запускаемый runas (может показать UAC)
     #[cfg(target_os = "windows")]
     {
-        if let Err(e) = singbox_stop_admin(app.clone()) {
-            error!("Не удалось остановить sing-box при выходе: {}", e);
+        if is_singbox_running_windows() {
+            if let Err(e) = singbox_stop_admin(app.clone()) {
+                error!("Не удалось остановить sing-box при выходе: {}", e);
+            }
         }
-        return;
     }
-    // Linux/прочие: sing-box у вас живет как CommandChild в state.singbox
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        if let Some(state) = app.try_state::<Arc<AppState>>() {
-            kill_singbox(&state);
+        if crate::linux::is_root() {
+            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                singbox_stop_unprivileged(&state);
+            }
+        } else if let Err(e) = crate::linux::stop_singbox_tun_pkexec() {
+            error!("Не удалось остановить sing-box при выходе: {}", e);
         }
     }
 }
@@ -451,30 +499,77 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
         })?;
 
     // найти конфиг
-    let cfg = {
+    let (cfg, all_configs) = {
         let list = state.configs.lock().unwrap();
-        list.iter()
+        let found = list
+            .iter()
             .find(|c| c.name == selected)
             .cloned()
             .ok_or_else(|| {
                 warn!("Запуск VPN невозможен: выбранный профиль {:?} не найден в списке", selected);
                 "Выбранный конфиг не найден (обновите список)"
-            })?
+            })?;
+        (found, list.clone())
     };
 
     info!("Запуск VPN: профиль {:?}", selected);
     let started = Instant::now();
     let state_arc = state.inner().clone();
     let settings = { state.settings.lock().unwrap().clone() };
-    let cfg_path = write_singbox_config(&app, &cfg.config, &settings, recovery_probe_port).map_err(|e| {
+    let (cfg_path, profile_socks_ports) = write_singbox_config(
+        &app,
+        &cfg.config,
+        &settings,
+        &all_configs,
+        recovery_probe_port,
+    )
+    .map_err(|e| {
         error!("Запуск VPN не удался: не удалось подготовить конфиг профиля {:?}: {}", selected, e);
         e
     })?;
+    state.set_profile_socks_ports(profile_socks_ports);
     let cfg_path_str = cfg_path.to_string_lossy().to_string();
     if let Err(e) = begin_singbox_run(&app, &state_arc, &cfg_path) {
+        state.clear_profile_socks_ports();
         state.set_running(false);
         error!("Запуск VPN отменён: конфиг профиля {:?} не прошёл sing-box check: {}", selected, e);
         return Err(e);
+    }
+
+    if settings.is_proxy_mode() {
+        let r = singbox_start_unprivileged(&app, &state_arc, &cfg_path_str).await;
+        match r {
+            Ok(()) => {
+                state.set_running_mode(Some("proxy"));
+                state.set_running(true);
+                if settings.system_proxy && recovery_probe_port.is_none() {
+                    if let Err(e) = crate::system_proxy::enable(
+                        &app,
+                        settings.effective_proxy_port(),
+                        settings.bypass_lan,
+                    ) {
+                        warn!(
+                            "Не удалось включить системный прокси (локальный прокси 127.0.0.1:{} работает): {}",
+                            settings.effective_proxy_port(),
+                            e
+                        );
+                    }
+                }
+                info!(
+                    "VPN запущен в режиме прокси (профиль {:?}, порт {}) за {} мс",
+                    selected,
+                    settings.effective_proxy_port(),
+                    started.elapsed().as_millis()
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                state.set_running_mode(None);
+                state.set_running(false);
+                error!("Запуск sing-box в режиме прокси не удался: {}", e);
+                return Err(describe_singbox_failure(&app, &state_arc, &e));
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -503,6 +598,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             ));
         }
 
+        state.set_running_mode(Some("tun"));
         state.set_running(true);
         set_system_dns_to_tun(&cfg_path);
         info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
@@ -548,22 +644,72 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             ));
         }
 
+        state.set_running_mode(Some("tun"));
         state.set_running(true);
         info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
         return Ok(());
     }
 
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        let r = singbox_start(app.clone(), state.clone(), cfg_path_str).await;
+        if crate::linux::is_root() {
+            let r = singbox_start_unprivileged(&app, &state_arc, &cfg_path_str).await;
+            match &r {
+                Ok(()) => {
+                    state.set_running_mode(Some("tun"));
+                    state.set_running(true);
+                    info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
+                }
+                Err(e) => {
+                    error!("Запуск sing-box не удался: {}", e);
+                    return Err(describe_singbox_failure(&app, &state_arc, e));
+                }
+            }
+            return r;
+        }
+        let bin = singbox_exe_path(&app).ok_or("Бинарник sing-box не найден")?;
+        crate::linux::start_singbox_tun_pkexec(&bin, &cfg_path_str, &singbox_extra_args(&app))?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if !crate::singbox::diagnostics::singbox_pids().is_empty() {
+                break;
+            }
+            if crate::linux::pkexec_child_exited() {
+                state.set_running(false);
+                return Err(describe_singbox_failure(
+                    &app,
+                    &state_arc,
+                    "sing-box не запустился через pkexec (отмена или ошибка авторизации)",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        if !wait_for_clash_api(5000).await {
+            state.set_running(false);
+            return Err(describe_singbox_failure(
+                &app,
+                &state_arc,
+                &format!("sing-box запустился, но Clash API на {} не ответил", clash_api_addr()),
+            ));
+        }
+        state.set_running_mode(Some("tun"));
+        state.set_running(true);
+        info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
+    {
+        let r = singbox_start_unprivileged(&app, &state_arc, &cfg_path_str).await;
         match &r {
             Ok(()) => {
+                state.set_running_mode(Some("tun"));
                 state.set_running(true);
                 info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
             }
             Err(e) => {
                 error!("Запуск sing-box не удался: {}", e);
-                return Err(describe_singbox_failure(&app, &state_arc, &e.clone()));
+                return Err(describe_singbox_failure(&app, &state_arc, e));
             }
         }
         return r;
@@ -576,15 +722,44 @@ pub async fn singbox_stop_platform(
     state: SharedState<'_>,
 ) -> Result<(), String> {
     info!("Остановка VPN по запросу пользователя");
-    #[cfg(target_os = "macos")]
-    let r = singbox_stop_root(app).await;
+    crate::system_proxy::disable(&app);
 
-    #[cfg(target_os = "windows")]
-    let r = singbox_stop_admin(app);
+    let active_mode = state.take_running_mode();
+    let has_child = state.has_unprivileged_child();
 
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let r = singbox_stop(app, state.clone()).await;
+    let r = if has_child || active_mode.as_deref() == Some("proxy") {
+        singbox_stop_unprivileged(state.inner());
+        Ok(())
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            singbox_stop_root(app).await
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if is_singbox_running_windows() {
+                singbox_stop_admin(app)
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if crate::linux::is_root() {
+                singbox_stop_unprivileged(state.inner());
+                Ok(())
+            } else {
+                crate::linux::stop_singbox_tun_pkexec()
+            }
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
+        {
+            singbox_stop_unprivileged(state.inner());
+            Ok(())
+        }
+    };
 
+    state.clear_profile_socks_ports();
     state.set_running(false);
     match &r {
         Ok(()) => info!("VPN остановлен"),
@@ -648,6 +823,14 @@ pub(crate) async fn stop_stale_singbox_macos() -> Result<(), String> {
 }
 
 pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
+    wait_for_clash_api_inner(timeout_ms, None).await
+}
+
+async fn wait_for_clash_api_with_child(timeout_ms: u64, state: &Arc<AppState>) -> bool {
+    wait_for_clash_api_inner(timeout_ms, Some(state)).await
+}
+
+async fn wait_for_clash_api_inner(timeout_ms: u64, watch_child: Option<&Arc<AppState>>) -> bool {
     let client = clash_api_client();
     let url = clash_api_url("/version");
     let started = Instant::now();
@@ -656,6 +839,12 @@ pub(crate) async fn wait_for_clash_api(timeout_ms: u64) -> bool {
     let mut last_problem = String::from("нет попыток");
 
     while Instant::now() < deadline {
+        if let Some(st) = watch_child {
+            if unprivileged_child_exited(st) {
+                last_problem = "процесс sing-box завершился до ответа Clash API".to_string();
+                break;
+            }
+        }
         attempts += 1;
         match client
             .get(&url)
