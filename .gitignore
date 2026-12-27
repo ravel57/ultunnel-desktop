@@ -28,3 +28,4 @@ dist-ssr
 /.ultasker.env
 /src-tauri/windows/UltunnelService/bin/**
 /src-tauri/windows/UltunnelService/obj/**
+/dist-appimage/

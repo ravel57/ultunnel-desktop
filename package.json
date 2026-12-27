@@ -12,7 +12,8 @@
   "dependencies": {
     "@tauri-apps/api": "~2.12.5",
     "country-flag-emoji-polyfill": "^0.1.10",
-    "vue": "^3.5.48"
+    "vue": "^3.5.48",
+    "yarn": "^1.22.22"
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.12.6",

@@ -1,9 +1,3 @@
-# Vue 3 + Vite
-
-This template should help get you started developing with Vue 3 in Vite. The template uses Vue 3 `<script setup>` SFCs, check out the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
-
-Learn more about IDE Support for Vue in the [Vue Docs Scaling up Guide](https://vuejs.org/guide/scaling-up/tooling.html#ide-support).
-
 ### build for macOS arm64
 
 ```
@@ -35,6 +29,14 @@ yarn tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis
 Установщик (`installMode: "both"`) предлагает два режима установки:
 - **С правами администратора (`Program Files`)** — режим VPN (TUN) по умолчанию (`install-defaults.json`: `connection_mode = "tun"`).
 - **Без прав администратора (`%LOCALAPPDATA%`)** — режим прокси по умолчанию (`install-defaults.json`: `connection_mode = "proxy"`, `system_proxy = true`). Для обычной учётной записи без прав администратора установщик запускается без запроса UAC и сразу ставит приложение в AppData.
+
+### build for Linux AppImage
+
+```bash
+sudo bash src-tauri/linux/bundle/package-linux.sh \
+    --target x86_64-unknown-linux-gnu \
+    --sing-box /home/petr/dev/GolandProjects/sing-box
+```
 
 ---
 
