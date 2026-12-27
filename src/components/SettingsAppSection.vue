@@ -76,7 +76,9 @@
 			{{
 				appOptions.connectionMode === 'proxy'
 					? t('connectionModeProxyHint')
-					: t('connectionModeTunHint')
+					: platform === 'linux'
+						? t('connectionModeTunHintLinux')
+						: t('connectionModeTunHint')
 			}}
 		</div>
 

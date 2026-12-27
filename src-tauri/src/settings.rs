@@ -160,7 +160,15 @@ pub const DEFAULT_PROXY_PORT: u16 = 10808;
 fn default_true() -> bool { true }
 fn default_subscription_update_hours() -> u32 { 6 }
 fn default_language() -> String { "system".to_string() }
-fn default_connection_mode() -> String { "tun".to_string() }
+fn default_connection_mode() -> String {
+    // На Linux (в т.ч. AppImage) по умолчанию запускаемся в режиме прокси без sudo/root;
+    // режим TUN доступен в настройках с одноразовой установкой ultunnel.service.
+    if cfg!(target_os = "linux") {
+        "proxy".to_string()
+    } else {
+        "tun".to_string()
+    }
+}
 fn default_proxy_port() -> u16 { DEFAULT_PROXY_PORT }
 fn default_system_proxy() -> bool {
     // На Windows (HKCU) и Linux (GNOME/KDE) системный прокси пользователя не требует прав администратора.
@@ -412,7 +420,7 @@ mod tests {
     #[test]
     fn proxy_mode_settings_normalize_and_default() {
         let mut s = LocalSettings::default();
-        assert!(!s.is_proxy_mode());
+        assert_eq!(s.is_proxy_mode(), cfg!(target_os = "linux"));
         assert_eq!(s.effective_proxy_port(), DEFAULT_PROXY_PORT);
 
         let mut opts = s.app_options();

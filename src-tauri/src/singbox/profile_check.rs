@@ -333,6 +333,16 @@ fn validate_outbound_standalone(
 
     let mut cmd = Command::new(&bin);
     cmd.arg("check").arg("-c").arg(&path);
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = bin.parent() {
+        let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        let ld = if prev.is_empty() {
+            dir.display().to_string()
+        } else {
+            format!("{}:{prev}", dir.display())
+        };
+        cmd.env("LD_LIBRARY_PATH", ld);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

@@ -562,6 +562,15 @@ pub(crate) async fn singbox_start_unprivileged(
     cmd.creation_flags(CREATE_NO_WINDOW);
     #[cfg(target_os = "linux")]
     {
+        if let Some(dir) = bin.parent() {
+            let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let ld = if prev.is_empty() {
+                dir.display().to_string()
+            } else {
+                format!("{}:{prev}", dir.display())
+            };
+            cmd.env("LD_LIBRARY_PATH", ld);
+        }
         use std::os::unix::process::CommandExt;
         unsafe {
             cmd.pre_exec(|| {
@@ -717,13 +726,37 @@ pub(crate) async fn stop_singbox_before_exit(app: &tauri::AppHandle) {
     }
     #[cfg(target_os = "linux")]
     {
-        if still_running && (crate::linux::is_root() || mode.as_deref() == Some("tun")) {
-            let res = tokio::task::spawn_blocking(|| {
+        if still_running || mode.as_deref() == Some("tun") {
+            let is_tun = mode.as_deref() == Some("tun");
+            let res = tokio::task::spawn_blocking(move || {
                 if crate::linux::is_root() {
                     kill_user_singbox_processes();
-                    Ok(())
-                } else {
+                    return Ok(());
+                }
+                match crate::linux::service_stop_singbox() {
+                    Ok(()) => {
+                        info!(
+                            "sing-box остановлен через сервис {} при выходе",
+                            crate::linux::SERVICE_NAME
+                        );
+                        return Ok(());
+                    }
+                    Err(crate::linux::ServiceError::Failed(e)) => {
+                        warn!(
+                            "Сервис {} не смог остановить sing-box при выходе: {}",
+                            crate::linux::SERVICE_NAME,
+                            e
+                        );
+                        if singbox_pids().is_empty() {
+                            return Ok(());
+                        }
+                    }
+                    Err(crate::linux::ServiceError::Unavailable(_)) => {}
+                }
+                if is_tun && !singbox_pids().is_empty() {
                     crate::linux::stop_singbox_tun_pkexec()
+                } else {
+                    Ok(())
                 }
             })
             .await;
@@ -780,8 +813,14 @@ pub(crate) fn stop_singbox_sync_fallback(app: &tauri::AppHandle) {
     }
     #[cfg(target_os = "linux")]
     {
-        if !singbox_pids().is_empty() && mode.as_deref() == Some("tun") && !crate::linux::is_root() {
-            let _ = crate::linux::stop_singbox_tun_pkexec();
+        if !singbox_pids().is_empty() && !crate::linux::is_root() {
+            match crate::linux::service_stop_singbox() {
+                Ok(()) => {}
+                Err(_) if mode.as_deref() == Some("tun") && !singbox_pids().is_empty() => {
+                    let _ = crate::linux::stop_singbox_tun_pkexec();
+                }
+                Err(_) => {}
+            }
         }
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
@@ -925,6 +964,19 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             if !singbox_pids().is_empty() && install_helper_if_needed().is_ok() {
                 if let Err(e) = stop_stale_singbox_macos().await {
                     warn!("Не удалось остановить прежний привилегированный sing-box перед запуском прокси: {}", e);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !singbox_pids().is_empty() {
+            kill_user_singbox_processes();
+            if !singbox_pids().is_empty() {
+                if let Err(e) = crate::linux::service_stop_singbox() {
+                    warn!(
+                        "Не удалось остановить прежний sing-box через {} перед запуском прокси: {:?}",
+                        crate::linux::SERVICE_NAME,
+                        e
+                    );
                 }
             }
         }
@@ -1123,41 +1175,122 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             return r;
         }
         let bin = singbox_exe_path(&app).ok_or("Бинарник sing-box не найден")?;
+        let extra_args = singbox_extra_args(&app);
+
+        // Останавливаем возможный пользовательский процесс (например, после режима прокси)
         if !singbox_pids().is_empty() {
-            warn!("Обнаружен оставшийся sing-box перед запуском TUN (Linux) — останавливаем его");
             kill_user_singbox_processes();
-            if !singbox_pids().is_empty() {
-                let _ = crate::linux::stop_singbox_tun_pkexec();
-            }
         }
-        crate::linux::start_singbox_tun_pkexec(&bin, &cfg_path_str, &singbox_extra_args(&app))?;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if !crate::singbox::diagnostics::singbox_pids().is_empty() {
-                break;
+
+        // 1) Приоритетный путь: системный systemd-сервис `ultunnel.service` (одноразовая установка
+        //    через pkexec при первом запуске TUN или обновлении sing-box; дальше — без sudo/пароля).
+        let bin_for_install = bin.clone();
+        let service_ready = tokio::task::spawn_blocking(move || {
+            crate::linux::ensure_service_installed(&bin_for_install)
+        })
+        .await
+        .map_err(|e| format!("Ошибка потока установки сервиса: {e}"))?;
+
+        match service_ready {
+            Ok(true) => {
+                let cfg_for_svc = cfg_path_str.clone();
+                let args_for_svc = extra_args.clone();
+                let start_res = tokio::task::spawn_blocking(move || {
+                    crate::linux::service_start_singbox(&cfg_for_svc, &args_for_svc)
+                })
+                .await
+                .map_err(|e| format!("Ошибка потока запуска сервиса: {e}"))?;
+
+                match start_res {
+                    Ok(pid) => {
+                        info!(
+                            "Сервис {} запустил sing-box (pid={})",
+                            crate::linux::SERVICE_NAME,
+                            pid
+                        );
+                        if !wait_for_clash_api(5000).await {
+                            state.set_running(false);
+                            let _ = tokio::task::spawn_blocking(crate::linux::service_stop_singbox)
+                                .await;
+                            return Err(describe_singbox_failure(
+                                &app,
+                                &state_arc,
+                                &format!(
+                                    "sing-box запустился, но Clash API на {} не ответил",
+                                    clash_api_addr()
+                                ),
+                            ));
+                        }
+                        state.set_running_mode(Some("tun"));
+                        state.set_running(true);
+                        info!(
+                            "VPN запущен (профиль {:?}) за {} мс",
+                            selected,
+                            started.elapsed().as_millis()
+                        );
+                        return Ok(());
+                    }
+                    Err(crate::linux::ServiceError::Failed(e))
+                    | Err(crate::linux::ServiceError::Unavailable(e)) => {
+                        state.set_running(false);
+                        error!(
+                            "Сервис {} не смог запустить sing-box: {}",
+                            crate::linux::SERVICE_NAME,
+                            e
+                        );
+                        return Err(describe_singbox_failure(&app, &state_arc, &e));
+                    }
+                }
             }
-            if crate::linux::pkexec_child_exited() {
+            Err(e) => {
                 state.set_running(false);
-                return Err(describe_singbox_failure(
-                    &app,
-                    &state_arc,
-                    "sing-box не запустился через pkexec (отмена или ошибка авторизации)",
-                ));
+                error!("{}", e);
+                return Err(e);
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(false) => {
+                // 2) Fallback для систем без systemd / python3: запуск через pkexec
+                //    (с копированием бинарника из AppImage FUSE в /tmp).
+                if !singbox_pids().is_empty() {
+                    warn!("Обнаружен оставшийся sing-box перед запуском TUN (Linux) — останавливаем его");
+                    let _ = crate::linux::stop_singbox_tun_pkexec();
+                }
+                crate::linux::start_singbox_tun_pkexec(&bin, &cfg_path_str, &extra_args)?;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < deadline {
+                    if !crate::singbox::diagnostics::singbox_pids().is_empty() {
+                        break;
+                    }
+                    if crate::linux::pkexec_child_exited() {
+                        state.set_running(false);
+                        return Err(describe_singbox_failure(
+                            &app,
+                            &state_arc,
+                            "sing-box не запустился через pkexec (отмена или ошибка авторизации)",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                if !wait_for_clash_api(5000).await {
+                    state.set_running(false);
+                    return Err(describe_singbox_failure(
+                        &app,
+                        &state_arc,
+                        &format!(
+                            "sing-box запустился, но Clash API на {} не ответил",
+                            clash_api_addr()
+                        ),
+                    ));
+                }
+                state.set_running_mode(Some("tun"));
+                state.set_running(true);
+                info!(
+                    "VPN запущен (профиль {:?}) за {} мс",
+                    selected,
+                    started.elapsed().as_millis()
+                );
+                return Ok(());
+            }
         }
-        if !wait_for_clash_api(5000).await {
-            state.set_running(false);
-            return Err(describe_singbox_failure(
-                &app,
-                &state_arc,
-                &format!("sing-box запустился, но Clash API на {} не ответил", clash_api_addr()),
-            ));
-        }
-        state.set_running_mode(Some("tun"));
-        state.set_running(true);
-        info!("VPN запущен (профиль {:?}) за {} мс", selected, started.elapsed().as_millis());
-        return Ok(());
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]
@@ -1218,7 +1351,29 @@ pub async fn singbox_stop_platform(
                 singbox_stop_unprivileged(state.inner());
                 Ok(())
             } else {
-                crate::linux::stop_singbox_tun_pkexec()
+                kill_user_singbox_processes();
+                if singbox_pids().is_empty() {
+                    Ok(())
+                } else {
+                    match tokio::task::spawn_blocking(crate::linux::service_stop_singbox).await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(crate::linux::ServiceError::Failed(e))) => {
+                            if singbox_pids().is_empty() {
+                                Ok(())
+                            } else {
+                                Err(e)
+                            }
+                        }
+                        Ok(Err(crate::linux::ServiceError::Unavailable(_))) => {
+                            if singbox_pids().is_empty() {
+                                Ok(())
+                            } else {
+                                crate::linux::stop_singbox_tun_pkexec()
+                            }
+                        }
+                        Err(e) => Err(format!("Ошибка потока остановки сервиса: {e}")),
+                    }
+                }
             }
         }
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows"), not(target_os = "linux")))]

@@ -4,7 +4,7 @@ mod browser_api;
 mod configs;
 mod helper;
 mod i18n;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 mod linux;
 mod logging;
 #[cfg(target_os = "macos")]
