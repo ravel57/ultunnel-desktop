@@ -34,7 +34,12 @@
 					@click="selectApp(a)"
 				>
 					<div class="appMain">
-						<div class="appName">{{ a.name }}</div>
+						<div class="appNameRow">
+							<span class="appName">{{ a.name }}</span>
+							<span v-if="a.processCount && a.processCount > 1" class="appCountBadge">
+								{{ t('groupedProcessesCount', { count: a.processCount }) }}
+							</span>
+						</div>
 						<div v-if="a.title" class="appTitle">{{ a.title }}</div>
 						<div v-if="configuredApps.includes(appValue(a))" class="appTitle">
 							{{ t('alreadyAdded') }}
@@ -162,12 +167,28 @@ function selectApp(app: RunningApp) {
 	gap: 4px;
 }
 
+.appNameRow {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
 .appName {
 	font-weight: 800;
 	font-size: 17px;
 	line-height: 1.3;
 	color: var(--text);
 	word-break: break-word;
+}
+
+.appCountBadge {
+	font-size: 12px;
+	font-weight: 600;
+	padding: 2px 8px;
+	border-radius: 999px;
+	background: var(--accent-soft);
+	color: var(--accent);
 }
 
 .appTitle {

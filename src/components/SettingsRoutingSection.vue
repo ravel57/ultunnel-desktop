@@ -31,7 +31,7 @@
 				</button>
 			</div>
 			<div class="chips">
-				<span v-for="a in split.proxyApps" :key="a" class="chip">
+				<span v-for="a in split.proxyApps" :key="a" class="chip" :title="a">
 					{{ a }}
 					<button type="button" class="chipX" @click="emit('removeSplitItem', 'proxyApps', a)">
 						×

@@ -137,6 +137,8 @@ export type RunningApp = {
 	name: string
 	path?: string | null
 	title?: string | null
+	processCount?: number | null
+	isAppBundle?: boolean | null
 }
 
 export type ProfileCheckResult = {

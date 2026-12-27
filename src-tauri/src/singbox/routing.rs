@@ -31,9 +31,13 @@ pub(crate) const DEFAULT_SOCKS5_PORT: u16 = 5613;
 #[serde(rename_all = "camelCase")]
 pub struct RunningApp {
     pub pid: u32,
-    pub name: String,          // например: chrome.exe
-    pub path: Option<String>,  // C:\Program Files\...\chrome.exe
+    pub name: String,          // например: chrome.exe или Google Chrome.app
+    pub path: Option<String>,  // C:\Program Files\...\chrome.exe или /Applications/Google Chrome.app
     pub title: Option<String>, // заголовок окна (если есть)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_app_bundle: Option<bool>,
 }
 
 #[tauri::command]
@@ -342,13 +346,142 @@ pub(crate) fn push_process_name_variants(names: &mut Vec<String>, name: &str) {
     }
 }
 
-pub(crate) fn split_process_tokens(list: &[String]) -> (Vec<String>, Vec<String>) {
+/// Находит внешний (корневой) `.app`-бандл по пути исполняемого файла на macOS.
+/// Вложенные хелперы вроде `.../Google Chrome.app/Contents/Frameworks/.../Google Chrome Helper.app/...`
+/// сворачиваются к родительскому бандлу `("/Applications/Google Chrome.app", "Google Chrome.app")`.
+pub(crate) fn extract_macos_app_bundle(path: &str) -> Option<(String, String)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let end_idx = if let Some(pos) = lower.find(".app/") {
+        pos + 4
+    } else if lower.ends_with(".app") {
+        trimmed.len()
+    } else {
+        return None;
+    };
+    let bundle_path = trimmed[..end_idx].trim_end_matches('/').to_string();
+    let bundle_name = bundle_path.rsplit('/').next()?.trim().to_string();
+    if bundle_name.is_empty() || bundle_name.eq_ignore_ascii_case(".app") {
+        return None;
+    }
+    Some((bundle_path, bundle_name))
+}
+
+/// Экранирует спецсимволы регулярных выражений (RE2/Go regexp, используемый в sing-box).
+fn escape_go_regex(literal: &str) -> String {
+    let mut out = String::with_capacity(literal.len() + 8);
+    for ch in literal.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Строит регулярное выражение `process_path_regex` для `.app`-бандла macOS, чтобы правило
+/// охватывало все процессы и хелперы внутри `<app_name>.app/` (Renderer, Network, GPU и т.д.).
+pub(crate) fn macos_app_bundle_regex(token: &str) -> Option<String> {
+    let clean = token.trim().trim_end_matches('/');
+    if clean.is_empty() || !clean.to_ascii_lowercase().ends_with(".app") {
+        return None;
+    }
+    if clean.eq_ignore_ascii_case(".app") {
+        return None;
+    }
+    if clean.contains('/') {
+        Some(format!("^{}/", escape_go_regex(clean)))
+    } else {
+        Some(format!("(^|/){}/", escape_go_regex(clean)))
+    }
+}
+
+/// Группирует список запущенных процессов macOS:
+/// - все процессы, находящиеся внутри одного `<app_name>.app`, объединяются в одну запись
+///   с именем `<app_name>.app`, путём к `.app`-бандлу и счётчиком `process_count`;
+/// - остальные (не `.app`) процессы дедуплицируются по `(name, path)`;
+/// - `.app`-приложения выводятся сверху списка в алфавитном порядке, затем прочие процессы.
+pub(crate) fn group_macos_running_apps(raw: Vec<RunningApp>) -> Vec<RunningApp> {
+    let mut grouped: BTreeMap<String, RunningApp> = BTreeMap::new();
+
+    for app in raw {
+        if let Some(ref p) = app.path {
+            if let Some((bundle_path, bundle_name)) = extract_macos_app_bundle(p) {
+                let key = format!("0:{}", bundle_path.to_ascii_lowercase());
+                grouped
+                    .entry(key)
+                    .and_modify(|existing| {
+                        let c = existing.process_count.unwrap_or(1) + 1;
+                        existing.process_count = Some(c);
+                    })
+                    .or_insert_with(|| RunningApp {
+                        pid: app.pid,
+                        name: bundle_name,
+                        path: Some(bundle_path),
+                        title: None,
+                        process_count: Some(1),
+                        is_app_bundle: Some(true),
+                    });
+                continue;
+            }
+        }
+
+        let path_key = app.path.as_deref().unwrap_or("").to_ascii_lowercase();
+        let name_key = app.name.to_ascii_lowercase();
+        let key = format!("1:{name_key}:{path_key}");
+        grouped
+            .entry(key)
+            .and_modify(|existing| {
+                let c = existing.process_count.unwrap_or(1) + 1;
+                existing.process_count = Some(c);
+            })
+            .or_insert_with(|| RunningApp {
+                pid: app.pid,
+                name: app.name,
+                path: app.path,
+                title: app.title,
+                process_count: Some(1),
+                is_app_bundle: Some(false),
+            });
+    }
+
+    let mut out: Vec<RunningApp> = grouped.into_values().collect();
+    out.sort_by(|a, b| {
+        let a_bundle = a.is_app_bundle.unwrap_or(false);
+        let b_bundle = b.is_app_bundle.unwrap_or(false);
+        b_bundle
+            .cmp(&a_bundle)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    out
+}
+
+pub(crate) struct ProcessTokens {
+    pub(crate) names: Vec<String>,
+    pub(crate) paths: Vec<String>,
+    pub(crate) path_regexes: Vec<String>,
+}
+
+pub(crate) fn split_process_tokens(list: &[String]) -> ProcessTokens {
     let mut names: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
+    let mut path_regexes: Vec<String> = Vec::new();
 
     for s in list {
         let token = s.trim();
         if token.is_empty() {
+            continue;
+        }
+
+        if let Some(regex) = macos_app_bundle_regex(token) {
+            path_regexes.push(regex);
             continue;
         }
 
@@ -371,8 +504,14 @@ pub(crate) fn split_process_tokens(list: &[String]) -> (Vec<String>, Vec<String>
     names.dedup();
     paths.sort_unstable();
     paths.dedup();
+    path_regexes.sort_unstable();
+    path_regexes.dedup();
 
-    (names, paths)
+    ProcessTokens {
+        names,
+        paths,
+        path_regexes,
+    }
 }
 
 pub(crate) fn apply_split_routing(cfg: &mut serde_json::Value, split: &SplitRoutingSettings) {
@@ -413,18 +552,25 @@ pub(crate) fn apply_split_routing(cfg: &mut serde_json::Value, split: &SplitRout
         json!({ "protocol": ["dns"], "action": "hijack-dns" }),
     ];
 
-    let (bypass_names, bypass_paths) = split_process_tokens(&split.bypass_apps);
-    if !bypass_paths.is_empty() {
+    let bypass = split_process_tokens(&split.bypass_apps);
+    if !bypass.path_regexes.is_empty() {
         rules.push(json!({
             "inbound": ["tun-in"],
-            "process_path": bypass_paths,
+            "process_path_regex": bypass.path_regexes,
             "outbound": split.direct_outbound
         }));
     }
-    if !bypass_names.is_empty() {
+    if !bypass.paths.is_empty() {
         rules.push(json!({
             "inbound": ["tun-in"],
-            "process_name": bypass_names,
+            "process_path": bypass.paths,
+            "outbound": split.direct_outbound
+        }));
+    }
+    if !bypass.names.is_empty() {
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "process_name": bypass.names,
             "outbound": split.direct_outbound
         }));
     }
@@ -444,18 +590,25 @@ pub(crate) fn apply_split_routing(cfg: &mut serde_json::Value, split: &SplitRout
         }));
     }
 
-    let (proxy_names, proxy_paths) = split_process_tokens(&split.proxy_apps);
-    if !proxy_paths.is_empty() {
+    let proxy = split_process_tokens(&split.proxy_apps);
+    if !proxy.path_regexes.is_empty() {
         rules.push(json!({
             "inbound": ["tun-in"],
-            "process_path": proxy_paths,
+            "process_path_regex": proxy.path_regexes,
             "outbound": split.proxy_outbound
         }));
     }
-    if !proxy_names.is_empty() {
+    if !proxy.paths.is_empty() {
         rules.push(json!({
             "inbound": ["tun-in"],
-            "process_name": proxy_names,
+            "process_path": proxy.paths,
+            "outbound": split.proxy_outbound
+        }));
+    }
+    if !proxy.names.is_empty() {
+        rules.push(json!({
+            "inbound": ["tun-in"],
+            "process_name": proxy.names,
             "outbound": split.proxy_outbound
         }));
     }
@@ -488,19 +641,19 @@ pub fn list_running_apps() -> Result<Vec<RunningApp>, String> {
     {
         let mut sys = System::new_all();
         sys.refresh_processes(ProcessesToUpdate::All, false);
-        let mut out: Vec<RunningApp> = sys
+        let raw: Vec<RunningApp> = sys
             .processes()
             .iter()
             .map(|(pid, proc_)| RunningApp {
                 pid: pid.to_string().parse::<u32>().unwrap_or(0),
-                name: proc_.name().to_os_string().into_string().unwrap(),
+                name: proc_.name().to_string_lossy().into_owned(),
                 path: proc_.exe().map(|p| p.display().to_string()),
                 title: None,
+                process_count: None,
+                is_app_bundle: None,
             })
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        out.dedup_by(|a, b| a.pid == b.pid);
-        Ok(out)
+        Ok(group_macos_running_apps(raw))
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
@@ -515,6 +668,8 @@ pub fn list_running_apps() -> Result<Vec<RunningApp>, String> {
                 name: proc_.name().to_os_string().into_string().unwrap_or_default(),
                 path: proc_.exe().map(|p| p.display().to_string()),
                 title: None,
+                process_count: None,
+                is_app_bundle: None,
             })
             .collect();
 
@@ -613,6 +768,8 @@ Get-Process |
             name,
             path,
             title,
+            process_count: None,
+            is_app_bundle: None,
         });
     }
 
@@ -706,6 +863,7 @@ pub(crate) fn apply_socks5_inbound(cfg: &mut serde_json::Value, enabled: bool, p
         let has_action = o.contains_key("action");
         let has_other_conditions = o.contains_key("process_name")
             || o.contains_key("process_path")
+            || o.contains_key("process_path_regex")
             || o.contains_key("domain_suffix")
             || o.contains_key("ip_cidr")
             || o.contains_key("port")
@@ -772,9 +930,11 @@ pub fn list_running_processes() -> Result<Vec<RunningApp>, String> {
                 let pid_u32: u32 = pid.to_string().parse::<u32>().unwrap_or(0);
                 RunningApp {
                     pid: pid_u32,
-                    name: proc_.name().to_os_string().into_string().unwrap(),
+                    name: proc_.name().to_string_lossy().into_owned(),
                     path: proc_.exe().map(|p| p.display().to_string()),
                     title: None,
+                    process_count: None,
+                    is_app_bundle: None,
                 }
             })
             .collect();
@@ -1772,5 +1932,164 @@ mod tests {
         assert!(inbounds.iter().any(|ib| ib["tag"] == "socks-in" && ib["listen_port"] == 5613));
         assert!(inbounds.iter().any(|ib| ib["tag"] == "socks-profile-0" && ib["listen_port"] == 5615));
         assert!(inbounds.iter().any(|ib| ib["tag"] == "socks-profile-1" && ib["listen_port"] == 5616));
+    }
+
+    #[test]
+    fn extract_macos_app_bundle_handles_main_nested_bare_and_cli() {
+        assert_eq!(
+            extract_macos_app_bundle("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Some((
+                "/Applications/Google Chrome.app".to_string(),
+                "Google Chrome.app".to_string()
+            ))
+        );
+        // Вложенный Helper.app сворачивается к родительскому Google Chrome.app
+        assert_eq!(
+            extract_macos_app_bundle(
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/131.0/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"
+            ),
+            Some((
+                "/Applications/Google Chrome.app".to_string(),
+                "Google Chrome.app".to_string()
+            ))
+        );
+        assert_eq!(
+            extract_macos_app_bundle("/Applications/Telegram.app"),
+            Some((
+                "/Applications/Telegram.app".to_string(),
+                "Telegram.app".to_string()
+            ))
+        );
+        assert_eq!(extract_macos_app_bundle("/usr/bin/curl"), None);
+        assert_eq!(extract_macos_app_bundle("/Users/petr/my.apple/bin/tool"), None);
+        assert_eq!(extract_macos_app_bundle("/Users/petr/.app"), None);
+        assert_eq!(extract_macos_app_bundle("/Users/petr/.app/Contents/MacOS/x"), None);
+    }
+
+    #[test]
+    fn group_macos_running_apps_collapses_app_bundles_and_sorts_them_first() {
+        let raw = vec![
+            RunningApp {
+                pid: 10,
+                name: "curl".into(),
+                path: Some("/usr/bin/curl".into()),
+                title: None,
+                process_count: None,
+                is_app_bundle: None,
+            },
+            RunningApp {
+                pid: 11,
+                name: "curl".into(),
+                path: Some("/usr/bin/curl".into()),
+                title: None,
+                process_count: None,
+                is_app_bundle: None,
+            },
+            RunningApp {
+                pid: 100,
+                name: "Google Chrome".into(),
+                path: Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()),
+                title: None,
+                process_count: None,
+                is_app_bundle: None,
+            },
+            RunningApp {
+                pid: 101,
+                name: "Google Chrome Helper (Renderer)".into(),
+                path: Some(
+                    "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)".into(),
+                ),
+                title: None,
+                process_count: None,
+                is_app_bundle: None,
+            },
+            RunningApp {
+                pid: 102,
+                name: "Google Chrome Helper (GPU)".into(),
+                path: Some(
+                    "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (GPU).app/Contents/MacOS/Google Chrome Helper (GPU)".into(),
+                ),
+                title: None,
+                process_count: None,
+                is_app_bundle: None,
+            },
+            RunningApp {
+                pid: 200,
+                name: "Arc".into(),
+                path: Some("/Applications/Arc.app/Contents/MacOS/Arc".into()),
+                title: None,
+                process_count: None,
+                is_app_bundle: None,
+            },
+        ];
+
+        let grouped = group_macos_running_apps(raw);
+        assert_eq!(grouped.len(), 3);
+
+        // .app-бандлы идут сверху в алфавитном порядке
+        assert_eq!(grouped[0].name, "Arc.app");
+        assert_eq!(grouped[0].path.as_deref(), Some("/Applications/Arc.app"));
+        assert_eq!(grouped[0].process_count, Some(1));
+        assert_eq!(grouped[0].is_app_bundle, Some(true));
+
+        assert_eq!(grouped[1].name, "Google Chrome.app");
+        assert_eq!(grouped[1].path.as_deref(), Some("/Applications/Google Chrome.app"));
+        assert_eq!(grouped[1].process_count, Some(3));
+        assert_eq!(grouped[1].is_app_bundle, Some(true));
+
+        // Обычные процессы идут после .app-бандлов и тоже дедуплицируются
+        assert_eq!(grouped[2].name, "curl");
+        assert_eq!(grouped[2].path.as_deref(), Some("/usr/bin/curl"));
+        assert_eq!(grouped[2].process_count, Some(2));
+        assert_eq!(grouped[2].is_app_bundle, Some(false));
+    }
+
+    #[test]
+    fn split_routing_uses_process_path_regex_for_macos_app_bundles() {
+        let mut cfg = server_profile();
+        let split = SplitRoutingSettings {
+            enabled: true,
+            proxy_apps: vec![
+                "/Applications/Google Chrome.app".into(),
+                "Telegram.app".into(),
+                "/Applications/App (Beta)+1.app".into(),
+                "/usr/bin/curl".into(),
+                "ssh".into(),
+            ],
+            bypass_apps: vec!["/Applications/Slack.app".into()],
+            ..Default::default()
+        };
+
+        apply_split_routing(&mut cfg, &split);
+
+        assert_eq!(cfg["route"]["find_process"], json!(true));
+        let r = rules(&cfg);
+
+        // bypass_apps -> process_path_regex -> direct
+        assert!(r.iter().any(|rule| {
+            rule.get("outbound") == Some(&json!("direct"))
+                && rule.get("process_path_regex") == Some(&json!(["^/Applications/Slack\\.app/"]))
+        }), "{r:?}");
+
+        // proxy_apps -> process_path_regex -> proxy (с экранированием спецсимволов)
+        assert!(r.iter().any(|rule| {
+            rule.get("outbound") == Some(&json!("proxy"))
+                && rule.get("process_path_regex")
+                    == Some(&json!([
+                        "(^|/)Telegram\\.app/",
+                        "^/Applications/App \\(Beta\\)\\+1\\.app/",
+                        "^/Applications/Google Chrome\\.app/"
+                    ]))
+        }), "{r:?}");
+
+        // Не-.app пути и имена остаются в process_path и process_name
+        assert!(r.iter().any(|rule| {
+            rule.get("outbound") == Some(&json!("proxy"))
+                && rule.get("process_path") == Some(&json!(["/usr/bin/curl"]))
+        }), "{r:?}");
+        assert!(r.iter().any(|rule| {
+            rule.get("outbound") == Some(&json!("proxy"))
+                && rule.get("process_name") == Some(&json!(["ssh"]))
+        }), "{r:?}");
     }
 }
