@@ -503,6 +503,58 @@ fn downloaded_newer(app: &AppHandle) -> Option<(String, PathBuf)> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
+fn shell_execute_runas(path: &Path, args: &[&str]) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_HIDE: i32 = 0;
+
+    let to_wide = |s: &OsStr| -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    };
+
+    let verb = to_wide(OsStr::new("runas"));
+    let file = to_wide(path.as_os_str());
+    let params_str = args.join(" ");
+    let params = to_wide(OsStr::new(&params_str));
+
+    // ShellExecuteW блокируется только на время окна UAC, а после подтверждения сразу
+    // возвращает > 32, когда повышенный процесс установщика уже гарантированно создан.
+    // В отличие от runas::Command::status(), оно не ждёт завершения установщика и не
+    // требует фонового потока, который погибал при app.exit(0) до запуска установщика.
+    let rc = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            ptr::null(),
+            SW_HIDE,
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else if rc == 5 {
+        Err("Обновление отменено: не предоставлены права администратора (UAC)".into())
+    } else {
+        Err(format!("Не удалось запустить установщик с правами администратора (код {rc})"))
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn launch_installer(path: &Path, silent: bool) -> Result<(), String> {
     use std::process::Command;
 
@@ -546,13 +598,7 @@ fn launch_installer(path: &Path, silent: bool) -> Result<(), String> {
             path.display(),
             args
         );
-        let mut cmd = runas::Command::new(path);
-        cmd.args(&args).show(false);
-        std::thread::spawn(move || {
-            if let Err(e) = cmd.status() {
-                error!("Тихий запуск установщика через runas завершился с ошибкой: {}", e);
-            }
-        });
+        shell_execute_runas(path, &args)?;
     } else {
         info!(
             "Запуск тихого обновления: {} {:?}",
@@ -748,7 +794,11 @@ async fn install_file(app: &AppHandle, version: &str, file: &Path, silent: bool)
     let result: Result<(), String> = {
         #[cfg(target_os = "windows")]
         {
-            launch_installer(file, silent)
+            let file = file.to_path_buf();
+            tauri::async_runtime::spawn_blocking(move || launch_installer(&file, silent))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r)
         }
         #[cfg(target_os = "macos")]
         {
