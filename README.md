@@ -20,6 +20,8 @@ bash src-tauri/macos/bundle/package-macos.sh \
   --target x86_64-apple-darwin
 ```
 
+---
+
 ### build installer for Windows (NSIS)
 
 ```powershell
@@ -29,6 +31,8 @@ yarn tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis
 Установщик (`installMode: "both"`) предлагает два режима установки:
 - **С правами администратора (`Program Files`)** — режим VPN (TUN) по умолчанию (`install-defaults.json`: `connection_mode = "tun"`).
 - **Без прав администратора (`%LOCALAPPDATA%`)** — режим прокси по умолчанию (`install-defaults.json`: `connection_mode = "proxy"`, `system_proxy = true`). Для обычной учётной записи без прав администратора установщик запускается без запроса UAC и сразу ставит приложение в AppData.
+
+---
 
 ### build for Linux AppImage
 
