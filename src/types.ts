@@ -141,6 +141,18 @@ export type RunningApp = {
 	isAppBundle?: boolean | null
 }
 
+export type DetectedBrowser = {
+	id: string
+	name: string
+	supportsDirectInstall: boolean
+	alreadyRegistered: boolean
+}
+
+export type InstallExtensionResult = {
+	method: 'external' | 'store_opened' | string
+	browserName: string
+}
+
 export type ProfileCheckResult = {
 	name: string
 	ok: boolean

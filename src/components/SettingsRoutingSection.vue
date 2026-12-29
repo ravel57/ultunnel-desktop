@@ -107,6 +107,54 @@
 				</span>
 			</div>
 		</div>
+		<div class="browserExtensionBlock">
+			<template v-if="chromiumBrowsers.length">
+				<label class="setting-row browserExtensionRow">
+					<span class="setting-label">{{ t('browserExtensionSelectLabel') }}</span>
+					<select
+						class="select"
+						:value="selectedBrowserId"
+						:disabled="extensionBusy"
+						@change="emit('update:selectedBrowserId', ($event.target as HTMLSelectElement).value)"
+					>
+						<option v-for="b in chromiumBrowsers" :key="b.id" :value="b.id">
+							{{ b.name }}{{ b.alreadyRegistered ? ` (${t('browserExtensionRegistered')})` : '' }}
+						</option>
+					</select>
+				</label>
+				<div class="actions browserExtensionActions">
+					<button
+						type="button"
+						class="btn"
+						:disabled="extensionBusy"
+						@click="emit('installChromeExtension', selectedBrowserId)"
+					>
+						{{ t('installChromeExtension') }}
+					</button>
+					<button
+						type="button"
+						class="btn btn-ghost browserStoreLinkBtn"
+						:disabled="extensionBusy"
+						@click="emit('openChromeExtensionStore', selectedBrowserId)"
+					>
+						{{ t('openChromeWebStore') }}
+					</button>
+				</div>
+			</template>
+			<div v-else class="actions browserExtensionActions">
+				<button
+					type="button"
+					class="btn btn-ghost"
+					:disabled="extensionBusy"
+					@click="emit('openChromeExtensionStore', '')"
+				>
+					{{ t('openChromeWebStore') }}
+				</button>
+			</div>
+			<div v-if="extensionNote" :class="extensionError ? 'error' : 'muted'" class="browserExtensionNote">
+				{{ extensionNote }}
+			</div>
+		</div>
 	</div>
 
 	<div class="card">
@@ -140,7 +188,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { SplitListKey, SplitRoutingSettings, TranslateFn } from '../types'
+import type { DetectedBrowser, SplitListKey, SplitRoutingSettings, TranslateFn } from '../types'
 
 const props = defineProps<{
 	bypassLan: boolean
@@ -149,6 +197,11 @@ const props = defineProps<{
 	selectedProfile: string
 	profileSocksPorts: Record<string, number>
 	socks5Inbound: boolean
+	chromiumBrowsers: DetectedBrowser[]
+	selectedBrowserId: string
+	extensionBusy: boolean
+	extensionNote: string
+	extensionError: boolean
 	routingIoBusy: boolean
 	routingIoNote: string
 	routingIoError: boolean
@@ -164,6 +217,9 @@ const emit = defineEmits<{
 	removeSplitItem: [list: SplitListKey, value: string]
 	setDomainProfile: [domain: string, profile: string | null]
 	toggleSocks5: [enabled: boolean]
+	'update:selectedBrowserId': [browserId: string]
+	installChromeExtension: [browserId: string]
+	openChromeExtensionStore: [browserId: string]
 	exportRouting: []
 	importRouting: []
 }>()
@@ -267,6 +323,33 @@ function addProxyDomain() {
 .socksPortCode {
 	font-size: 12px;
 	opacity: 0.85;
+}
+
+.browserExtensionBlock {
+	margin-top: 14px;
+	padding-top: 14px;
+	border-top: 1px solid var(--divider);
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.browserExtensionRow {
+	padding: 0;
+}
+
+.browserExtensionActions {
+	margin-top: 0;
+	flex-wrap: wrap;
+}
+
+.browserStoreLinkBtn {
+	font-size: 13px;
+}
+
+.browserExtensionNote {
+	font-size: 13px;
+	line-height: 1.45;
 }
 
 .importExportHint {

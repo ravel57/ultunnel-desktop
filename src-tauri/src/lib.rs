@@ -1,6 +1,7 @@
 mod api;
 mod autostart;
 mod browser_api;
+mod browser_ext;
 mod configs;
 mod helper;
 mod i18n;
@@ -192,6 +193,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_platform,
+            browser_ext::list_chromium_browsers,
+            browser_ext::install_chrome_extension,
+            browser_ext::open_chrome_extension,
             configs::get_access_key,
             i18n::get_system_language,
             configs::set_access_key,

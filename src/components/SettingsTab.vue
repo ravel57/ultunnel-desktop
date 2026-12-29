@@ -80,6 +80,11 @@
 			:selected-profile="selectedProfile"
 			:profile-socks-ports="profileSocksPorts"
 			:socks5-inbound="socks5Inbound"
+			:chromium-browsers="chromiumBrowsers"
+			:selected-browser-id="selectedBrowserId"
+			:extension-busy="extensionBusy"
+			:extension-note="extensionNote"
+			:extension-error="extensionError"
 			:routing-io-busy="routingIoBusy"
 			:routing-io-note="routingIoNote"
 			:routing-io-error="routingIoError"
@@ -92,6 +97,9 @@
 			@remove-split-item="(list, value) => emit('removeSplitItem', list, value)"
 			@set-domain-profile="(domain, profile) => emit('setDomainProfile', domain, profile)"
 			@toggle-socks5="emit('toggleSocks5', $event)"
+			@update:selected-browser-id="emit('update:selectedBrowserId', $event)"
+			@install-chrome-extension="emit('installChromeExtension', $event)"
+			@open-chrome-extension-store="emit('openChromeExtensionStore', $event)"
 			@export-routing="emit('exportRouting')"
 			@import-routing="emit('importRouting')"
 		/>
@@ -120,6 +128,7 @@ import {
 	SETTINGS_SECTIONS,
 	type AppOptions,
 	type Appearance,
+	type DetectedBrowser,
 	type SettingsSectionId,
 	type SplitListKey,
 	type SplitRoutingSettings,
@@ -155,6 +164,11 @@ const props = defineProps<{
 	selectedProfile: string
 	profileSocksPorts: Record<string, number>
 	socks5Inbound: boolean
+	chromiumBrowsers: DetectedBrowser[]
+	selectedBrowserId: string
+	extensionBusy: boolean
+	extensionNote: string
+	extensionError: boolean
 	routingIoBusy: boolean
 	routingIoNote: string
 	routingIoError: boolean
@@ -182,6 +196,9 @@ const emit = defineEmits<{
 	removeSplitItem: [list: SplitListKey, value: string]
 	setDomainProfile: [domain: string, profile: string | null]
 	toggleSocks5: [enabled: boolean]
+	'update:selectedBrowserId': [browserId: string]
+	installChromeExtension: [browserId: string]
+	openChromeExtensionStore: [browserId: string]
 	exportRouting: []
 	importRouting: []
 	removeDnsServer: [server: string]

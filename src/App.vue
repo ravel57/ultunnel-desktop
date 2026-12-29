@@ -65,6 +65,11 @@
 			:selected-profile="selectedProfile"
 			:profile-socks-ports="profileSocksPorts"
 			:socks5-inbound="socks5Inbound"
+			:chromium-browsers="chromiumBrowsers"
+			:selected-browser-id="selectedBrowserId"
+			:extension-busy="extensionBusy"
+			:extension-note="extensionNote"
+			:extension-error="extensionError"
 			:routing-io-busy="routingIoBusy"
 			:routing-io-note="routingIoNote"
 			:routing-io-error="routingIoError"
@@ -89,6 +94,9 @@
 			@remove-split-item="removeSplitItem"
 			@set-domain-profile="setDomainProfile"
 			@toggle-socks5="saveSocks5Inbound"
+			@update:selected-browser-id="selectedBrowserId = $event"
+			@install-chrome-extension="installChromeExtension"
+			@open-chrome-extension-store="openChromeExtensionStore"
 			@export-routing="exportRouting"
 			@import-routing="importRouting"
 			@remove-dns-server="removeDnsServer"
@@ -181,6 +189,8 @@ import {
 	normalizeAppOptions,
 	type ActiveTab,
 	type AppOptions,
+	type DetectedBrowser,
+	type InstallExtensionResult,
 	type RunningApp,
 	type SettingsSectionId,
 	type SplitListKey,
@@ -247,6 +257,11 @@ const errorText = ref('')
 
 const split = ref<SplitRoutingSettings>(defaultSplit())
 const profileSocksPorts = ref<Record<string, number>>({})
+const chromiumBrowsers = ref<DetectedBrowser[]>([])
+const selectedBrowserId = ref('')
+const extensionBusy = ref(false)
+const extensionNote = ref('')
+const extensionError = ref(false)
 const socks5Inbound = ref(false)
 const dnsServers = ref<string[]>([])
 const dnsError = ref('')
@@ -371,6 +386,9 @@ function openSettingsTab() {
 function openSettingsSection(id: SettingsSectionId | null) {
 	settingsSection.value = id
 	errorText.value = ''
+	if (id === 'routing') {
+		void loadChromiumBrowsers()
+	}
 	if (appRoot.value) appRoot.value.scrollTop = 0
 }
 
@@ -627,6 +645,56 @@ async function openLogs() {
 		await invoke('open_logs')
 	} catch (e) {
 		errorText.value = String(e)
+	}
+}
+
+async function loadChromiumBrowsers() {
+	try {
+		const list = await invoke<DetectedBrowser[]>('list_chromium_browsers')
+		chromiumBrowsers.value = list
+		if (!list.length) {
+			selectedBrowserId.value = ''
+		} else if (!list.some((b) => b.id === selectedBrowserId.value)) {
+			selectedBrowserId.value = list[0].id
+		}
+	} catch {
+		chromiumBrowsers.value = []
+		selectedBrowserId.value = ''
+	}
+}
+
+async function installChromeExtension(browserId: string) {
+	extensionBusy.value = true
+	extensionNote.value = ''
+	extensionError.value = false
+	try {
+		const res = await invoke<InstallExtensionResult>('install_chrome_extension', {
+			browserId: browserId || null,
+		})
+		if (res.method === 'external') {
+			extensionNote.value = t('browserExtensionExternalDone', { browser: res.browserName })
+			await loadChromiumBrowsers()
+		} else {
+			extensionNote.value = t('browserExtensionStoreOpened', { browser: res.browserName })
+		}
+	} catch (e) {
+		extensionError.value = true
+		extensionNote.value = String(e)
+	} finally {
+		extensionBusy.value = false
+	}
+}
+
+async function openChromeExtensionStore(browserId: string) {
+	extensionNote.value = ''
+	extensionError.value = false
+	try {
+		await invoke('open_chrome_extension', {
+			browserId: browserId || null,
+		})
+	} catch (e) {
+		extensionError.value = true
+		extensionNote.value = String(e)
 	}
 }
 
