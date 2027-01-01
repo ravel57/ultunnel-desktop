@@ -69,7 +69,7 @@ impl Drop for WinJobObject {
 }
 
 #[cfg(target_os = "windows")]
-mod win_job {
+pub(super) mod win_job {
     use core::ffi::c_void;
     use super::WinJobObject;
 
@@ -125,7 +125,7 @@ mod win_job {
         pub(super) fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
-    pub(super) fn attach_kill_on_close(process_handle: *mut c_void) -> Option<WinJobObject> {
+    pub(in crate::singbox) fn attach_kill_on_close(process_handle: *mut c_void) -> Option<WinJobObject> {
         unsafe {
             let job = CreateJobObjectW(core::ptr::null_mut(), core::ptr::null());
             if job.is_null() {
@@ -831,18 +831,7 @@ pub(crate) fn stop_singbox_sync_fallback(app: &tauri::AppHandle) {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn is_singbox_running_windows() -> bool {
-    let mut cmd = Command::new("tasklist");
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .args(["/FI", "IMAGENAME eq sing-box.exe"]);
-    let out = cmd.output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-            // tasklist выводит имя процесса, если он найден
-            s.contains("sing-box.exe")
-        }
-        _ => false,
-    }
+    !singbox_pids().is_empty()
 }
 
 #[cfg(target_os = "windows")]
@@ -914,7 +903,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
         .clone()
         .ok_or_else(|| {
             warn!("Запуск VPN невозможен: профиль не выбран");
-            "Не выбран конфиг"
+            "Не выбран профиль"
         })?;
 
     // найти конфиг
@@ -926,7 +915,7 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             .cloned()
             .ok_or_else(|| {
                 warn!("Запуск VPN невозможен: выбранный профиль {:?} не найден в списке", selected);
-                "Выбранный конфиг не найден (обновите список)"
+                "Выбранный профиль не найден. Обновите список профилей."
             })?;
         (found, list.clone())
     };
@@ -935,12 +924,15 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
     let started = Instant::now();
     let state_arc = state.inner().clone();
     let settings = { state.settings.lock().unwrap().clone() };
-    let (cfg_path, profile_socks_ports) = write_singbox_config(
+    let runtime_dir = crate::device_license::RuntimeDirectory::new()?;
+    let cfg_path = runtime_dir.path().join("singbox.json");
+    let profile_socks_ports = write_singbox_config(
         &app,
         &cfg.config,
         &settings,
         &all_configs,
         recovery_probe_port,
+        &cfg_path,
     )
     .map_err(|e| {
         error!("Запуск VPN не удался: не удалось подготовить конфиг профиля {:?}: {}", selected, e);

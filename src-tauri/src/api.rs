@@ -11,64 +11,50 @@ pub struct ProxyConfig {
     pub config: Value, // sing-box JSON
 }
 
-const CONFIGS_ENDPOINT: &str = "https://admin.ultunnel.ru/api/v1/get-users-proxy-servers-singbox";
-
-/// Хост панели (должен совпадать с хостом в CONFIGS_ENDPOINT). Трафик к нему идёт мимо VPN,
-/// чтобы обновление конфигов работало, даже если выбранный профиль не подключается.
+const LICENSE_API: &str = "https://admin.ultunnel.ru/api/v1/license";
 pub(crate) const API_HOST: &str = "admin.ultunnel.ru";
 
 pub async fn fetch_raw_configs(secret_key: &str) -> Result<Value, String> {
-    let url = reqwest::Url::parse_with_params(
-        CONFIGS_ENDPOINT,
-        &[("secretKey", secret_key), ("platform", "desktop")],
-    )
-    .map_err(|e| {
-        let msg = format!("url parse error: {e}");
-        tracing::error!("{}", msg);
-        msg
-    })?;
+    let platform = match std::env::consts::OS {
+        "macos" => "macos",
+        "windows" => "windows",
+        _ => "linux",
+    };
+    license_request(reqwest::Method::POST, &format!("profiles?platform={platform}&format=desktop"), secret_key).await
+}
 
-    let client = reqwest::Client::new();
-
-    // В URL есть secretKey, поэтому ни его, ни полный адрес в лог/ошибки не попадают.
-    tracing::info!("Запрос конфигов: {}", CONFIGS_ENDPOINT);
-    let started = std::time::Instant::now();
-
-    let resp = client.get(url).send().await.map_err(|e| {
-        let kind = if e.is_timeout() {
-            "таймаут"
-        } else if e.is_connect() {
-            "ошибка соединения"
-        } else {
-            "ошибка запроса"
-        };
-        let e = e.without_url();
-        let msg = format!("{kind} при обращении к {CONFIGS_ENDPOINT}: {e:?}");
-        tracing::error!("{}", msg);
-        msg
-    })?;
-
-    tracing::info!(
-        "Ответ API конфигов: HTTP {} за {} мс",
-        resp.status(),
-        started.elapsed().as_millis()
-    );
-
-    if !resp.status().is_success() {
-        let msg = format!("HTTP {} for {}", resp.status(), CONFIGS_ENDPOINT);
-        tracing::error!("{}", msg);
-        return Err(msg);
+pub async fn license_status(secret_key: &str, revoke: Option<String>) -> Result<Value, String> {
+    if let Some(id) = revoke {
+        if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+            return Err("Invalid activation ID".to_string());
+        }
+        license_request(reqwest::Method::DELETE, &format!("activations/{id}"), secret_key).await
+    } else {
+        license_request(reqwest::Method::GET, "status", secret_key).await
     }
+}
 
-    let json = resp.json::<Value>().await.map_err(|e| {
-        let e = e.without_url();
-        let msg = format!("json parse error for {CONFIGS_ENDPOINT}: {e:?}");
-        tracing::error!("{}", msg);
-        msg
-    })?;
-
-    tracing::info!("Конфиги от API успешно получены");
-    Ok(json)
+async fn license_request(method: reqwest::Method, path: &str, secret_key: &str) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
+        .build().map_err(|error| error.to_string())?;
+    let response = client.request(method, format!("{LICENSE_API}/{path}"))
+        .header("X-Access-Key", secret_key.trim())
+        .header("X-Device-Key", crate::device_license::credential()?)
+        .send().await.map_err(|error| error.without_url().to_string())?;
+    match response.status().as_u16() {
+        200 => response.json().await.map_err(|error| error.without_url().to_string()),
+        409 if path.starts_with("profiles?") => Err(crate::i18n::tr(
+            "Все 5 активаций заняты.",
+            "All 5 activation slots are in use.",
+        ).into()),
+        410 if path.starts_with("profiles?") => Err(crate::i18n::tr(
+            "Доступ к VPN для этого устройства отозван.",
+            "VPN access for this device has been revoked.",
+        ).into()),
+        code => Err(format!("HTTP {code}")),
+    }
 }
 
 fn parse_config_value(v: &Value) -> Option<Value> {
@@ -174,7 +160,7 @@ pub fn normalize_configs(raw: Value) -> Result<Vec<ProxyConfig>, String> {
 
     if out.is_empty() {
         tracing::error!("API вернул пустой список конфигов (элементов в ответе: {})", arr.len());
-        return Err("API вернул пустой список конфигов".into());
+        return Err("Сервер вернул пустой список профилей".into());
     }
 
     tracing::info!(

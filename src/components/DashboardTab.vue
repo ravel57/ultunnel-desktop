@@ -93,11 +93,11 @@
 				@click="emit('openProfileSheet')"
 				:disabled="loadingProfiles"
 			>
-				<span class="profileSelectText" :class="{ placeholder: !selectedProfile }">
+				<span class="profileSelectText" :class="{ placeholder: !selectedProfile && !appOptions.autoBestServer }">
 					{{
 						loadingProfiles
 							? t('loading')
-							: selectedProfile || (profilesCount ? t('selectProfile') : t('profilesNotLoaded'))
+							: appOptions.autoBestServer && profilesCount ? t('bestProfile') : selectedProfile || (profilesCount ? t('selectProfile') : t('profilesNotLoaded'))
 					}}
 				</span>
 				<svg class="profileSelectChevron" viewBox="0 0 24 24" aria-hidden="true">

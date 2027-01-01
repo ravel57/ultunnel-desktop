@@ -1452,11 +1452,11 @@ pub(crate) fn apply_proxy_mode(cfg: &mut Value, port: u16) {
 
 pub(crate) fn apply_recovery_probe(cfg: &mut Value, port: u16, proxy: &str) -> Result<(), String> {
     const TAG: &str = "ultunnel-recovery-probe";
-    let root = cfg.as_object_mut().ok_or("Некорректный конфиг для проверки скорости")?;
+    let root = cfg.as_object_mut().ok_or("Некорректная конфигурация для проверки скорости")?;
     let inbounds = root.entry("inbounds").or_insert_with(|| json!([]));
     let inbounds = inbounds.as_array_mut().ok_or("Некорректные inbounds для проверки скорости")?;
     if inbounds.iter().any(|inbound| inbound.get("tag").and_then(Value::as_str) == Some(TAG)) {
-        return Err("В конфиге уже используется тег проверки скорости".into());
+        return Err("В конфигурации уже используется тег проверки скорости".into());
     }
     inbounds.push(json!({"type": "mixed", "tag": TAG, "listen": "127.0.0.1", "listen_port": port}));
     let rules = route_rules_mut(root);

@@ -4,15 +4,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::thread::sleep;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -28,31 +28,15 @@ use tracing::info;
 use tracing::warn;
 
 use crate::api::ProxyConfig;
-use crate::singbox::config::apply_singbox_logging;
-use crate::singbox::config::ensure_clash_api;
 use crate::singbox::config::fix_transport_type_and_mode;
-use crate::singbox::diagnostics::begin_singbox_run;
-use crate::singbox::diagnostics::describe_singbox_failure;
 use crate::singbox::diagnostics::first_line;
-use crate::singbox::diagnostics::prepare_singbox_log_file;
-#[cfg(target_os = "windows")]
-use crate::singbox::process::is_singbox_running_windows;
-use crate::singbox::process::singbox_start_platform;
-use crate::singbox::process::singbox_start_unprivileged;
-use crate::singbox::process::singbox_stop_platform;
-use crate::singbox::process::singbox_stop_unprivileged;
 use crate::singbox::singbox_exe_path;
 #[cfg(windows)]
 use crate::singbox::CREATE_NO_WINDOW;
-use crate::state::AppState;
 use crate::state::SharedState;
 
 /// Таймаут одного запроса с учётом первого handshake WireGuard/AmneziaWG.
 const PROFILE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Порт первого локального mixed-inbound'а для проверки; остальным профилям
-/// порты выделяются последовательно (base + индекс).
-const PROFILE_CHECK_BASE_PORT: u16 = 28100;
 
 pub(crate) static PROFILE_CHECKING: AtomicBool = AtomicBool::new(false);
 
@@ -99,18 +83,6 @@ pub(crate) fn emit_profile_check_event(app: &AppHandle, event: ProfileCheckEvent
     }
 }
 
-pub(crate) fn is_platform_running(state: &Arc<AppState>) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        return is_singbox_running_windows();
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        state.running.load(Ordering::Relaxed)
-    }
-}
-
 pub(crate) fn strip_ansi_escape_codes(text: &str) -> String {
     let mut output = String::new();
     let mut chars = text.chars().peekable();
@@ -135,7 +107,10 @@ pub(crate) struct ProfileCheckRoute {
 }
 
 // Keep the complete dependency graph, with a separate tag namespace per profile.
-pub(crate) fn extract_profile_outbound(cfg: &ProxyConfig, tag: &str) -> Result<ProfileCheckRoute, String> {
+pub(crate) fn extract_profile_outbound(
+    cfg: &ProxyConfig,
+    tag: &str,
+) -> Result<ProfileCheckRoute, String> {
     let mut config = cfg.config.clone();
     fix_transport_type_and_mode(&mut config);
     let mut nodes: HashMap<String, (Value, bool)> = HashMap::new();
@@ -238,7 +213,7 @@ pub(crate) fn extract_profile_outbound(cfg: &ProxyConfig, tag: &str) -> Result<P
                         || peer.get("port").and_then(Value::as_u64).unwrap_or(0) == 0
                 })
             {
-                return Err("В конфиге WireGuard/AmneziaWG отсутствует адрес или порт peer. Обновите конфиги из админки".into());
+                return Err("В профиле WireGuard/AmneziaWG отсутствует адрес или порт узла. Обновите профили из панели управления".into());
             }
             obj.insert("system".into(), json!(false));
             obj.remove("name");
@@ -305,7 +280,7 @@ fn collect_profile_dependencies(
 /// всему процессу — тогда не проверится вообще ни один профиль. Проверка не точечная
 /// (под конкретное известное поле), а общая: что бы ни было не так с профилем,
 /// он просто не попадёт в общий конфиг.
-fn validate_outbound_standalone(
+async fn validate_outbound_standalone(
     app: &AppHandle,
     idx: usize,
     route: &ProfileCheckRoute,
@@ -331,7 +306,7 @@ fn validate_outbound_standalone(
     let json_str = serde_json::to_string(&probe_cfg).map_err(|e| e.to_string())?;
     fs::write(&path, json_str).map_err(|e| e.to_string())?;
 
-    let mut cmd = Command::new(&bin);
+    let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("check").arg("-c").arg(&path);
     #[cfg(target_os = "linux")]
     if let Some(dir) = bin.parent() {
@@ -346,8 +321,11 @@ fn validate_outbound_standalone(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = cmd.output();
+    let output = run_profile_validation(cmd, wait_for_measurement_cancel()).await;
     let _ = fs::remove_file(&path);
+    let Some(output) = output else {
+        return Err("Проверка прервана".into());
+    };
 
     match output {
         Ok(out) if out.status.success() => Ok(()),
@@ -378,7 +356,7 @@ fn validate_outbound_standalone(
 ///
 /// Профили, у которых не удалось извлечь outbound, в конфиг не попадают — для них
 /// сразу формируется ProfileCheckResult с ошибкой (возвращается отдельно).
-pub(crate) fn build_parallel_check_config(
+async fn build_parallel_check_config(
     app: &AppHandle,
     configs: &[ProxyConfig],
 ) -> (Value, Vec<(String, u16)>, Vec<ProfileCheckResult>) {
@@ -389,18 +367,29 @@ pub(crate) fn build_parallel_check_config(
     let mut mapping: Vec<(String, u16)> = Vec::with_capacity(configs.len());
     let mut immediate_failures: Vec<ProfileCheckResult> = Vec::new();
 
+    let mut listeners = Vec::new();
     for (idx, cfg) in configs.iter().enumerate() {
         let out_tag = format!("chk-out-{idx}");
         let in_tag = format!("chk-in-{idx}");
-        let port = PROFILE_CHECK_BASE_PORT.saturating_add(idx as u16);
-
-        let extracted = extract_profile_outbound(cfg, &out_tag).and_then(|route| {
-            validate_outbound_standalone(app, idx, &route)?;
-            Ok(route)
-        });
+        if CANCELLED.load(Ordering::Relaxed) {
+            break;
+        }
+        let extracted = async {
+            let route = extract_profile_outbound(cfg, &out_tag)?;
+            validate_outbound_standalone(app, idx, &route).await?;
+            let listener =
+                std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            listeners.push(listener);
+            Ok::<_, String>((route, port))
+        }
+        .await;
+        if CANCELLED.load(Ordering::Relaxed) {
+            break;
+        }
 
         match extracted {
-            Ok(route) => {
+            Ok((route, port)) => {
                 endpoints.extend(route.endpoints);
                 outbounds.extend(route.outbounds);
                 inbounds.push(json!({
@@ -446,45 +435,126 @@ pub(crate) fn build_parallel_check_config(
     (cfg_value, mapping, immediate_failures)
 }
 
-pub(crate) fn write_parallel_check_config(app: &AppHandle, cfg: &Value) -> Result<PathBuf, String> {
-    let dir = crate::paths::app_data_dir(app)?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+pub(crate) const CHECK_CONFIG_FILE: &str = "singbox-profile-check.json";
 
-    let path: PathBuf = dir.join("singbox-profile-check.json");
-    let mut v = cfg.clone();
-
-    ensure_clash_api(&mut v);
-    if let Some(log_path) = prepare_singbox_log_file(app) {
-        apply_singbox_logging(&mut v, &log_path);
-    }
-
-    let json = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())?;
-
-    Ok(path)
+struct CheckProcess {
+    child: Child,
+    config: PathBuf,
+    #[cfg(windows)]
+    _job: Option<super::process::WinJobObject>,
 }
 
-pub(crate) async fn start_singbox_for_check(
-    app: AppHandle,
-    state: &Arc<AppState>,
-    cfg_path: PathBuf,
-) -> Result<(), String> {
-    let cfg_path_str = cfg_path.to_string_lossy().to_string();
-    if let Err(e) = begin_singbox_run(&app, state, &cfg_path) {
-        state.set_running(false);
-        error!("Проверка профилей: общий конфиг не прошёл sing-box check: {}", e);
-        return Err(e);
+impl Drop for CheckProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.config);
+    }
+}
+
+async fn start_singbox_for_check(
+    app: &AppHandle,
+    config: &Value,
+    port: u16,
+) -> Result<CheckProcess, String> {
+    let bin = singbox_exe_path(app).ok_or("Бинарник sing-box не найден")?;
+    let dir = crate::paths::app_data_dir(app)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(CHECK_CONFIG_FILE);
+    let json = serde_json::to_vec(config).map_err(|e| e.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(&json) {
+        let _ = fs::remove_file(&path);
+        return Err(e.to_string());
+    }
+    drop(file);
+
+    let mut command = Command::new(&bin);
+    command
+        .args(["run", "-c"])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dir) = bin.parent() {
+            let prev = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            command.env("LD_LIBRARY_PATH", format!("{}:{prev}", dir.display()));
+        }
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
-    // Проверка профилей использует только локальные mixed-inbound'ы (без TUN),
-    // поэтому запускается без прав администратора на macOS, Windows и Linux.
-    if let Err(e) = singbox_start_unprivileged(&app, state, &cfg_path_str).await {
-        state.set_running(false);
-        error!("Проверка профилей: запуск sing-box не удался: {}", e);
-        return Err(describe_singbox_failure(&app, state, &e));
+    let child = command.spawn().map_err(|e| {
+        let _ = fs::remove_file(&path);
+        e.to_string()
+    })?;
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        super::process::win_job::attach_kill_on_close(child.as_raw_handle())
+    };
+    let mut process = CheckProcess {
+        child,
+        config: path,
+        #[cfg(windows)]
+        _job: job,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if CANCELLED.load(Ordering::Relaxed) {
+                return Err("Проверка прервана".to_string());
+            }
+            if let Some(status) = process.child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!("Процесс проверки sing-box завершился: {status}"));
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "Локальный порт проверки sing-box не открылся".to_string())??;
+    Ok(process)
+}
+
+async fn run_profile_validation(
+    mut command: tokio::process::Command,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Option<std::io::Result<std::process::Output>> {
+    command.kill_on_drop(true);
+    tokio::select! {
+        biased;
+        _ = cancelled => None,
+        output = command.output() => Some(output),
     }
-    state.set_running(true);
-    Ok(())
+}
+
+async fn wait_for_measurement_cancel() {
+    while !CANCELLED.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Запрашивает IP через mixed-inbound профиля; резервный сервис использует тот же туннель.
@@ -636,28 +706,11 @@ pub async fn check_profiles(
 
     if configs.is_empty() {
         warn!("Проверка профилей не начата: список профилей пуст");
-        return Err("Профили не загружены. Нажмите «Обновить конфиги» в настройках.".to_string());
+        return Err("Профили не загружены. Нажмите «Обновить профили» в настройках.".to_string());
     }
 
-    let was_running = is_platform_running(&state_arc);
     let total = configs.len();
     let check_started = Instant::now();
-    info!(
-        "Начата параллельная проверка профилей: всего={}, VPN был запущен={}, таймаут на профиль={} мс",
-        total, was_running, PROFILE_CHECK_TIMEOUT.as_millis()
-    );
-
-    // Текущий sing-box (обычный рабочий VPN) останавливаем, только если он был запущен —
-    // вместо него на время проверки поднимается отдельный не-привилегированный инстанс.
-    if was_running {
-        if let Err(e) = singbox_stop_platform(app.clone(), state.clone()).await {
-            warn!(
-                "Проверка профилей: не удалось остановить текущий sing-box: {}",
-                e
-            );
-        }
-        sleep(Duration::from_millis(300));
-    }
 
     for cfg in configs.iter() {
         emit_profile_check_event(
@@ -673,106 +726,122 @@ pub async fn check_profiles(
         );
     }
 
-    let (merged_config, mapping, immediate_failures) = build_parallel_check_config(&app, &configs);
+    let (merged_config, mapping, immediate_failures) =
+        build_parallel_check_config(&app, &configs).await;
 
     let mut results: Vec<ProfileCheckResult> = immediate_failures;
 
-    if !mapping.is_empty() {
-        match write_parallel_check_config(&app, &merged_config) {
-            Ok(cfg_path) => {
-                match start_singbox_for_check(app.clone(), &state_arc, cfg_path).await {
-                    Ok(()) => {
-                        let done = Arc::new(AtomicUsize::new(0));
-                        let tasks = mapping.iter().map(|(name, port)| {
-                            check_one_profile(app.clone(), name.clone(), *port, total, done.clone())
-                        });
-                        results.extend(join_all(tasks).await);
-                        if full.unwrap_or(false) {
-                            let panel_snis =
-                                speed_test::sibling_snis(all_configs.iter().map(|c| {
-                                    (c.name.as_str(), speed_test::profile_sni(&c.config))
-                                }));
-                            let mut queue: Vec<usize> =
-                                (0..results.len()).filter(|&i| results[i].ok).collect();
-                            queue.sort_by_key(|&i| results[i].measurement.ping_ms);
-                            for i in queue {
-                                if CANCELLED.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let name = results[i].name.clone();
-                                let port = mapping.iter().find(|(n, _)| n == &name).unwrap().1;
-                                let profile = configs.iter().find(|c| c.name == name);
-                                let sni = profile
-                                    .and_then(|c| speed_test::profile_sni(&c.config))
-                                    .or_else(|| {
-                                        panel_snis.get(&speed_test::server_key(&name)).cloned()
-                                    });
-                                let endpoint = speed_test::resolve_profile_session_endpoint(
-                                    profile.and_then(|c| c.speedtest_base_url.as_deref()),
-                                    profile.and_then(|c| c.subscription_url.as_deref()),
-                                    sni.as_deref(),
-                                );
-                                results[i].measurement.download_mbps = None;
-                                results[i].measurement.upload_mbps = None;
-                                results[i].measurement.speed_error = None;
-                                match endpoint {
-                                    Ok(endpoint) => {
-                                        for reverse in [true, false] {
-                                            if CANCELLED.load(Ordering::Relaxed) {
+    if let Some((_, port)) = mapping
+        .first()
+        .filter(|_| !CANCELLED.load(Ordering::Relaxed))
+    {
+        match start_singbox_for_check(&app, &merged_config, *port).await {
+            Ok(mut process) => {
+                let done = Arc::new(AtomicUsize::new(0));
+                let tasks = mapping.iter().map(|(name, port)| {
+                    check_one_profile(app.clone(), name.clone(), *port, total, done.clone())
+                });
+                tokio::select! {
+                    _ = wait_for_measurement_cancel() => {}
+                    measured = join_all(tasks) => results.extend(measured),
+                }
+                if full.unwrap_or(false) {
+                    let panel_snis = speed_test::sibling_snis(
+                        all_configs
+                            .iter()
+                            .map(|c| (c.name.as_str(), speed_test::profile_sni(&c.config))),
+                    );
+                    let mut queue: Vec<usize> =
+                        (0..results.len()).filter(|&i| results[i].ok).collect();
+                    queue.sort_by_key(|&i| results[i].measurement.ping_ms);
+                    for i in queue {
+                        if CANCELLED.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let name = results[i].name.clone();
+                        let port = mapping.iter().find(|(n, _)| n == &name).unwrap().1;
+                        let profile = configs.iter().find(|c| c.name == name);
+                        let sni = profile
+                            .and_then(|c| speed_test::profile_sni(&c.config))
+                            .or_else(|| panel_snis.get(&speed_test::server_key(&name)).cloned());
+                        let endpoint = speed_test::resolve_profile_session_endpoint(
+                            profile.and_then(|c| c.speedtest_base_url.as_deref()),
+                            profile.and_then(|c| c.subscription_url.as_deref()),
+                            sni.as_deref(),
+                        );
+                        let mut measurement = results[i].measurement.clone();
+                        measurement.download_mbps = None;
+                        measurement.upload_mbps = None;
+                        measurement.speed_error = None;
+                        match endpoint {
+                            Ok(endpoint) => {
+                                for reverse in [true, false] {
+                                    if CANCELLED.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let app = app.clone();
+                                    let name = name.clone();
+                                    let endpoint = endpoint.clone();
+                                    let mut worker = tauri::async_runtime::spawn_blocking(
+                                        move || {
+                                            let (session, expires_at) =
+                                                speed_test::open_session(port, &endpoint)?;
+                                            speed_test::iperf_session(
+                                                port,
+                                                &session.host,
+                                                session.port,
+                                                expires_at,
+                                                reverse,
+                                                |mbps| {
+                                                    let _ = app.emit("server-speed-progress", json!({"name":name,"phase":if reverse {"download"} else {"upload"},"liveMbps":mbps}));
+                                                },
+                                            )
+                                        },
+                                    );
+                                    let speed = tokio::select! {
+                                        output = &mut worker => output.map_err(|e| e.to_string()).and_then(|r| r),
+                                        _ = wait_for_measurement_cancel() => {
+                                            // Closing the local proxy interrupts HTTP and iperf sockets.
+                                            let _ = process.child.kill();
+                                            let _ = worker.await;
+                                            break;
+                                        }
+                                    };
+                                    if CANCELLED.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    match speed {
+                                        Ok(value) if reverse => {
+                                            measurement.download_mbps = Some(value)
+                                        }
+                                        Ok(value) => measurement.upload_mbps = Some(value),
+                                        Err(e) => {
+                                            measurement.speed_error = Some(e);
+                                            if reverse {
                                                 break;
-                                            }
-                                            let app = app.clone();
-                                            let name = name.clone();
-                                            let endpoint = endpoint.clone();
-                                            let speed = tauri::async_runtime::spawn_blocking(move || {
-                                            let (session, expires_at) = speed_test::open_session(port, &endpoint)?;
-                                            speed_test::iperf_session(port, &session.host, session.port, expires_at, reverse, |mbps| {
-                                                let _ = app.emit("server-speed-progress", json!({"name":name,"phase":if reverse {"download"} else {"upload"},"liveMbps":mbps}));
-                                            })
-                                        }).await.map_err(|e| e.to_string()).and_then(|r| r);
-                                            match speed {
-                                                Ok(value) if reverse => {
-                                                    results[i].measurement.download_mbps =
-                                                        Some(value)
-                                                }
-                                                Ok(value) => {
-                                                    results[i].measurement.upload_mbps = Some(value)
-                                                }
-                                                Err(e) => {
-                                                    results[i].measurement.speed_error = Some(e);
-                                                    if reverse {
-                                                        break;
-                                                    }
-                                                }
                                             }
                                         }
                                     }
-                                    Err(error) => results[i].measurement.speed_error = Some(error),
                                 }
-                                results[i].measurement.speed_measured_at = Some(
-                                    std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis() as u64,
-                                );
-                                let _ = app.emit("server-measurement", &results[i]);
                             }
+                            Err(error) => measurement.speed_error = Some(error),
                         }
-                    }
-                    Err(e) => {
-                        error!("Проверка профилей: не удалось запустить sing-box: {}", e);
-                        results.extend(mapping.into_iter().map(|(name, _)| ProfileCheckResult {
-                            measurement: Measurement::default(),
-                            name,
-                            ok: false,
-                            ip: None,
-                            error: Some(e.clone()),
-                        }));
+                        if CANCELLED.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        measurement.speed_measured_at = Some(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as u64,
+                        );
+                        results[i].measurement = measurement;
+                        let _ = app.emit("server-measurement", &results[i]);
                     }
                 }
             }
             Err(e) => {
-                error!("Проверка профилей: не удалось подготовить конфиг: {}", e);
+                error!("Проверка профилей: не удалось запустить sing-box: {}", e);
                 results.extend(mapping.into_iter().map(|(name, _)| ProfileCheckResult {
                     measurement: Measurement::default(),
                     name,
@@ -783,21 +852,6 @@ pub async fn check_profiles(
             }
         }
     }
-
-    singbox_stop_unprivileged(&state_arc);
-    sleep(Duration::from_millis(300));
-
-    let mut restore_error = None;
-    if was_running {
-        if let Err(e) = singbox_start_platform(app.clone(), state.clone()).await {
-            error!("Не удалось восстановить VPN после проверки профилей: {}", e);
-            restore_error = Some(format!("Не удалось восстановить VPN после замера: {e}"));
-            crate::vpn::USER_WANTS_RUNNING.store(false, Ordering::SeqCst);
-        }
-    } else {
-        state_arc.set_running(false);
-    }
-    crate::vpn::emit_status(&app, restore_error.clone());
 
     let ok_count = results.iter().filter(|r| r.ok).count();
     info!(
@@ -819,9 +873,6 @@ pub async fn check_profiles(
         },
     );
 
-    if let Some(error) = restore_error {
-        return Err(error);
-    }
     Ok(results)
 }
 
@@ -888,4 +939,23 @@ async fn measure_ping(port: u16) -> Result<(u64, u64, u64), String> {
         }
     }
     Err(last_error)
+}
+
+#[cfg(all(test, unix))]
+mod cancellation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_interrupts_an_in_flight_config_validation() {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("10");
+        let cancelled = tokio::time::sleep(Duration::from_millis(100));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_profile_validation(command, cancelled),
+        )
+        .await
+        .expect("validation must return when Stop is requested");
+        assert!(result.is_none());
+    }
 }

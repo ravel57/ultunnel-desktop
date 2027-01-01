@@ -20,7 +20,7 @@ use crate::logging::app_log_path;
 use crate::singbox::clash_api_secret;
 use crate::singbox::clash_api_url;
 use crate::singbox::config::preflight_check_config;
-use crate::singbox::profile_check::PROFILE_CHECKING;
+use crate::singbox::profile_check::CHECK_CONFIG_FILE;
 use crate::state::APP_HANDLE;
 use crate::state::AppState;
 use crate::state::EXITING;
@@ -139,7 +139,11 @@ pub(crate) fn singbox_pids() -> Vec<u32> {
         .iter()
         .filter(|(_, p)| {
             let name = p.name().to_string_lossy().to_ascii_lowercase();
-            name == "sing-box" || name == "sing-box.exe"
+            (name == "sing-box" || name == "sing-box.exe")
+                && !p.cmd().iter().any(|arg| {
+                    std::path::Path::new(arg).file_name()
+                        == Some(std::ffi::OsStr::new(CHECK_CONFIG_FILE))
+                })
         })
         .map(|(pid, _)| pid.as_u32())
         .collect()
@@ -209,9 +213,7 @@ pub(crate) fn spawn_singbox_watchdog(state: Arc<AppState>) {
                 if EXITING.load(Ordering::SeqCst) {
                     return;
                 }
-                // во время проверки профилей ядро намеренно перезапускается
-                if PROFILE_CHECKING.load(Ordering::SeqCst)
-                    || !state.running.load(Ordering::Relaxed)
+                if !state.running.load(Ordering::Relaxed)
                     || state.singbox_starting.load(Ordering::SeqCst)
                     || crate::vpn::RECONNECTING.load(Ordering::SeqCst)
                 {

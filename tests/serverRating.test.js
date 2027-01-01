@@ -50,3 +50,17 @@ test('ping refresh keeps speed and its timestamp; failed speed clears old number
   assert.equal(failedSpeed.status, 'success')
   assert.notEqual(serverScore(failedSpeed), null)
 })
+
+// A cold start must request a measurement instead of selecting the first server.
+test('pinned best profile requires usable measurements for existing servers', async () => {
+  const { bestProfile } = await import('../src/serverRating.js')
+  assert.equal(bestProfile(['A', 'B'], []), null)
+  assert.equal(bestProfile([], [{ name: 'A', ok: true, pingMs: 20 }]), null)
+  assert.equal(bestProfile(['A'], [{ name: 'removed', ok: true, pingMs: 10 }]), null)
+  assert.equal(bestProfile(['A'], [{ name: 'A', ok: false, pingMs: 10 }]), null)
+  assert.equal(bestProfile(['A'], [{ name: 'A', ok: true }]), null)
+  assert.equal(bestProfile(['A', 'B'], [
+    { name: 'A', ok: true, pingMs: 300 },
+    { name: 'B', ok: true, pingMs: 40 },
+  ]), 'B')
+})

@@ -16,6 +16,8 @@ use crate::api::normalize_configs;
 use crate::state::AppState;
 use crate::state::SharedState;
 
+static PROFILE_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tauri::command]
 pub fn get_access_key(state: SharedState) -> String {
     state.settings.lock().unwrap().access_key.clone()
@@ -29,6 +31,9 @@ pub fn set_access_key(state: SharedState, key: String) -> Result<(), String> {
         info!("Ключ доступа удалён");
     } else {
         info!("Ключ доступа обновлён (длина={})", key.len());
+    }
+    if s.access_key != key {
+        s.license_profiles_migrated = false;
     }
     s.access_key = key;
     s.save(&state.settings_path).map_err(|e| {
@@ -96,9 +101,19 @@ pub async fn load_configs(state: State<'_, Arc<AppState>>) -> Result<Vec<String>
     refresh_configs(state.inner()).await
 }
 
+#[tauri::command]
+pub async fn get_license(state: State<'_, Arc<AppState>>, revoke: Option<String>) -> Result<serde_json::Value, String> {
+    let key = state.settings.lock().unwrap().access_key.clone();
+    if key.is_empty() {
+        return Err("Access key is required".into());
+    }
+    crate::api::license_status(&key, revoke).await
+}
+
 /// Загружает профили по ключу доступа, сохраняет их в configs.json и обновляет трей.
 /// При ошибке остаётся прежний (сохранённый) список.
 pub(crate) async fn refresh_configs(state: &Arc<AppState>) -> Result<Vec<String>, String> {
+    let _refresh = PROFILE_REFRESH.lock().await;
     let access_key = {
         let s = state.settings.lock().unwrap();
         s.access_key.clone()
@@ -132,23 +147,25 @@ pub(crate) async fn refresh_configs(state: &Arc<AppState>) -> Result<Vec<String>
         }
     };
 
-    {
-        let mut stored = state.configs.lock().unwrap();
-        *stored = configs.clone();
+    if configs.is_empty() {
+        return Err("No VPN profiles were returned".into());
     }
-
-    save_configs_to_file(&state.configs_path, &configs).map_err(|e| {
-        error!("Ошибка сохранения configs.json: {}", e);
-        e
-    })?;
-
     {
-        let mut s = state.settings.lock().unwrap();
-        s.subscription_updated_at = crate::vpn::unix_now();
-        if let Err(e) = s.save(&state.settings_path) {
-            warn!("Не удалось сохранить время обновления подписки: {}", e);
+        let mut settings = state.settings.lock().unwrap();
+        if settings.access_key != access_key {
+            return Err("The access key changed during the refresh".into());
+        }
+        save_configs_to_file(&state.configs_path, &configs).map_err(|error| {
+            error!("Ошибка сохранения configs.json: {error}");
+            error
+        })?;
+        settings.subscription_updated_at = crate::vpn::unix_now();
+        settings.license_profiles_migrated = true;
+        if let Err(error) = settings.save(&state.settings_path) {
+            warn!("Не удалось сохранить время обновления подписки: {error}");
         }
     }
+    *state.configs.lock().unwrap() = configs.clone();
 
     let names: Vec<String> = configs.into_iter().map(|c| c.name).collect();
     info!("Список конфигов обновлён");
@@ -161,30 +178,36 @@ pub(crate) fn configs_path_from_settings(settings_path: &Path) -> PathBuf {
 }
 
 pub(crate) fn load_configs_from_file(path: &Path) -> Vec<ProxyConfig> {
-    match fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str::<Vec<ProxyConfig>>(&s).unwrap_or_else(|e| {
-            error!(
-                "Не удалось разобрать {}: {} — список профилей пуст",
-                path.display(),
-                e
-            );
-            Vec::new()
-        }),
-        Err(e) => {
-            info!(
-                "Сохранённые профили не загружены ({}): {}",
-                path.display(),
-                e
-            );
-            Vec::new()
+    let Ok(data) = fs::read(path) else { return Vec::new() };
+    let sealed = crate::device_license::is_sealed(&data);
+    let data = if sealed {
+        match crate::device_license::open(&data, b"profiles") {
+            Ok(data) => data,
+            Err(error) => {
+                warn!("{error}");
+                return Vec::new();
+            }
+        }
+    } else {
+        data
+    };
+    let Ok(configs) = serde_json::from_slice::<Vec<ProxyConfig>>(&data) else {
+        return Vec::new();
+    };
+    if !sealed {
+        if let Err(error) = save_configs_to_file(path, &configs) {
+            warn!("Could not migrate the local profile cache: {error}");
+            return Vec::new();
         }
     }
+    configs
 }
 
 pub(crate) fn save_configs_to_file(path: &Path, configs: &[ProxyConfig]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let json = serde_json::to_string_pretty(configs).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    let json = serde_json::to_vec(configs).map_err(|e| e.to_string())?;
+    let sealed = crate::device_license::seal(&json, b"profiles")?;
+    crate::device_license::write_atomic(path, &sealed)
 }

@@ -8,3 +8,5 @@ export function mergeMeasurement(
 	previous: ProfileCheckResult | undefined,
 	preserveSpeed: boolean,
 ): ProfileCheckResult
+
+export function bestProfile(names: string[], results: ProfileCheckResult[]): string | null

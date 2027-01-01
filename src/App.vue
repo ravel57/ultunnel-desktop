@@ -46,6 +46,7 @@
 			:access-key="accessKey"
 			:loading-configs="loadingConfigs"
 			:checking-profiles="checkingProfiles"
+		:measurement-cancelling="measurementCancelling"
 			:error-text="errorText"
 			:appearance="appearance"
 			:app-options="appOptions"
@@ -149,6 +150,7 @@
 	/>
 
 	<ProfileSheet
+		:auto-best-server="appOptions.autoBestServer"
 		:open="profileSheetOpen"
 		:profiles="profiles"
 		:selected-profile="selectedProfile"
@@ -162,6 +164,7 @@
 		:t="t"
 		@close="closeProfileSheet"
 		@choose-profile="chooseProfile"
+		@choose-best-profile="chooseBestProfile"
 		@check-profiles="(full, selected) => checkProfiles(full, selected)"
 		@cancel-measurement="cancelMeasurement"
 	/>
@@ -250,6 +253,8 @@ const vpnAction = ref<VpnAction | null>(null)
 
 const profiles = ref<string[]>([])
 const selectedProfile = ref('')
+const selectingBestProfile = ref(false)
+let autoBestAttemptKey: string | null = null
 const accessKey = ref('')
 const loadingProfiles = ref(false)
 const loadingConfigs = ref(false)
@@ -300,12 +305,15 @@ const {
 
 const {
 	checkingProfiles,
+	measurementCancelling,
 	profileCheckProgress,
 	profileCheckTotal,
 	profileCheckResults,
 	checkDisabled,
 	profileItems,
 	selectedProfileDetails,
+	rankedWorkingProfiles,
+	bestProfile,
 	registerEvents: registerProfileCheckEvents,
 	checkProfiles,
 	cancelMeasurement,
@@ -318,7 +326,6 @@ const {
 	loadingProfiles,
 	loadingConfigs,
 	errorText,
-	resetDashboardTraffic,
 	t,
 })
 
@@ -543,7 +550,7 @@ async function restartVpnToApply() {
 }
 
 async function toggleRun() {
-	if (vpnBusy.value || checkingProfiles.value) return
+	if (vpnBusy.value || checkingProfiles.value || selectingBestProfile.value) return
 	vpnBusy.value = true
 	try {
 		errorText.value = ''
@@ -574,14 +581,73 @@ async function toggleRun() {
 	}
 }
 
+// A virtual profile enables the existing setting; only real server names go to storage.
+async function chooseBestProfile() {
+	if (selectingBestProfile.value || checkingProfiles.value || vpnBusy.value || vpnReconnecting.value || !profiles.value.length) return
+	selectingBestProfile.value = true
+	vpnBusy.value = true
+	autoBestAttemptKey = JSON.stringify(profiles.value)
+	const wasRunning = isRunning.value
+	try {
+		errorText.value = ''
+		const options = { ...appOptions.value, autoBestServer: true }
+		await invoke('set_app_options', { options })
+		appOptions.value = options
+		closeProfileSheet()
+		if (!bestProfile.value) {
+			vpnBusy.value = false
+			await checkProfiles(false)
+		}
+		if (!appOptions.value.autoBestServer) return
+		const best = bestProfile.value
+		if (!best) {
+			errorText.value = t('bestProfileUnavailable')
+			return
+		}
+		vpnBusy.value = true
+		// Await ranking persistence before restarting: vpn_connect reads the saved order.
+		await invoke('set_profile_ranking', { names: rankedWorkingProfiles.value })
+		const changed = selectedProfile.value !== best
+		await invoke('set_selected_profile', { profile: best })
+		selectedProfile.value = best
+		if (changed && wasRunning && isRunning.value) {
+			vpnAction.value = 'restarting'
+			await invoke('vpn_restart')
+			isRunning.value = await invoke<boolean>('get_state')
+		}
+	} catch (error) {
+		errorText.value = String(error)
+		isRunning.value = await invoke<boolean>('get_state').catch(() => false)
+	} finally {
+		vpnAction.value = null
+		vpnBusy.value = false
+		selectingBestProfile.value = false
+	}
+}
+
+// Cover enabling the same setting from Settings/tray and restoring it on app launch.
+// One automatic attempt per profile list avoids retry loops when every server is offline.
+watch(
+	() => [appOptions.value.autoBestServer, JSON.stringify(profiles.value), loadingProfiles.value, loadingConfigs.value, vpnBusy.value, vpnReconnecting.value, checkingProfiles.value, selectingBestProfile.value],
+	() => {
+		if (!appOptions.value.autoBestServer) { autoBestAttemptKey = null; return }
+		if (loadingProfiles.value || loadingConfigs.value || selectingBestProfile.value || checkingProfiles.value || vpnBusy.value || vpnReconnecting.value || bestProfile.value || !profiles.value.length) return
+		const key = JSON.stringify(profiles.value)
+		if (autoBestAttemptKey === key) return
+		autoBestAttemptKey = key
+		void chooseBestProfile()
+	},
+)
+
 async function chooseProfile(name: string) {
-	if (checkingProfiles.value || vpnBusy.value) return
+	if (checkingProfiles.value || vpnBusy.value || selectingBestProfile.value) return
 	vpnBusy.value = true
 	errorText.value = ''
 	if (isRunning.value) vpnAction.value = 'restarting'
 	try {
 		if (await invoke<boolean>('vpn_select_profile', { profile: name })) {
 			selectedProfile.value = name
+			appOptions.value.autoBestServer = false
 			closeProfileSheet()
 		}
 	} catch (error) {

@@ -1,9 +1,8 @@
-#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 fn main() {
-	#[cfg(target_os = "macos")]
-	{
+	let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+	if target_os == "macos" {
 		const OBJC_FILE: &str = "macos/smjobbless.m";
 		println!("cargo:rerun-if-changed={}", OBJC_FILE);
 
@@ -26,18 +25,11 @@ fn main() {
 		println!("cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
 	}
 
-	let attrs = {
-		let mut attrs = tauri_build::Attributes::new();
-
-		#[cfg(target_os = "windows")]
-		{
-			let mut windows = tauri_build::WindowsAttributes::new();
-			windows = windows.app_manifest(include_str!("manifest.xml").to_string());
-			attrs = attrs.windows_attributes(windows);
-		}
-
-		attrs
-	};
-
+	let mut attrs = tauri_build::Attributes::new();
+	if target_os == "windows" {
+		let windows = tauri_build::WindowsAttributes::new()
+			.app_manifest(include_str!("manifest.xml").to_string());
+		attrs = attrs.windows_attributes(windows);
+	}
 	tauri_build::try_build(attrs).expect("tauri build failed");
 }

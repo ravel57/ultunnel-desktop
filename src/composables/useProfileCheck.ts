@@ -2,6 +2,7 @@ import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import {
+	bestProfile as findBestProfile,
 	loadMeasurements,
 	mergeMeasurement as mergeStoredMeasurement,
 	rankProfiles,
@@ -27,7 +28,6 @@ export function useProfileCheck(params: {
 	loadingProfiles: Ref<boolean>
 	loadingConfigs: Ref<boolean>
 	errorText: Ref<string>
-	resetDashboardTraffic: () => void
 	t: TranslateFn
 }) {
 	const {
@@ -39,7 +39,6 @@ export function useProfileCheck(params: {
 		loadingProfiles,
 		loadingConfigs,
 		errorText,
-		resetDashboardTraffic,
 		t,
 	} = params
 
@@ -106,6 +105,11 @@ export function useProfileCheck(params: {
 	const rankedProfiles = computed(() =>
 		rankProfiles(profiles.value, profileCheckResults.value),
 	)
+
+	const rankedWorkingProfiles = computed(() =>
+		rankedProfiles.value.filter((name) => serverScore(getResult(name)) !== null),
+	)
+	const bestProfile = computed(() => findBestProfile(profiles.value, profileCheckResults.value))
 
 	const checkDisabled = computed(
 		() =>
@@ -221,7 +225,7 @@ export function useProfileCheck(params: {
 				profileCheckProgress.value = Number(payload.index || profileCheckProgress.value || 0)
 
 				if (payload.status === 'finished') {
-					profileCheckProgress.value = profileCheckTotal.value
+					if (!measurementCancelling.value) profileCheckProgress.value = profileCheckTotal.value
 					return
 				}
 
@@ -243,10 +247,12 @@ export function useProfileCheck(params: {
 	}
 
 	async function cancelMeasurement() {
+		if (!checkingProfiles.value || measurementCancelling.value) return
 		measurementCancelling.value = true
 		try {
 			await invoke('cancel_profile_measurement')
 		} catch (e) {
+			measurementCancelling.value = false
 			errorText.value = String(e)
 		}
 	}
@@ -283,8 +289,6 @@ export function useProfileCheck(params: {
 				.filter((r) => targetSet.has(r.name) || r.status !== 'pending')
 
 			const wasRunning = isRunning.value
-			isRunning.value = false
-			resetDashboardTraffic()
 
 			const payload: { full: boolean; profiles?: string[] } = { full }
 			if (selectedProfiles && selectedProfiles.length > 0) {
@@ -298,6 +302,14 @@ export function useProfileCheck(params: {
 						byName.set(prev.name, prev)
 					}
 				}
+				if (measurementCancelling.value) {
+					for (const previous of measurementsBeforeRun.value) {
+						if (targetSet.has(previous.name) && previous.status !== 'pending') byName.set(previous.name, previous)
+					}
+					for (const current of profileCheckResults.value) {
+						if (targetSet.has(current.name) && current.status === 'success') byName.set(current.name, current)
+					}
+				}
 				for (const r of results) {
 					const merged = mergeResult(r, !full || !r.speedMeasuredAt)
 					if (merged.status !== 'pending') {
@@ -307,13 +319,16 @@ export function useProfileCheck(params: {
 				profileCheckResults.value = Array.from(byName.values())
 			}
 			persistMeasurements(profileCheckResults.value)
-			profileCheckProgress.value = profileCheckTotal.value || profileCheckResults.value.length
+			if (!measurementCancelling.value) {
+				profileCheckProgress.value = profileCheckTotal.value || profileCheckResults.value.length
+			}
 			isRunning.value = await invoke<boolean>('get_state').catch(() => wasRunning)
 		} catch (e) {
 			errorText.value = String(e)
 			isRunning.value = await invoke<boolean>('get_state').catch(() => false)
 		} finally {
 			checkingProfiles.value = false
+			measurementCancelling.value = false
 			speedProgress.value = {}
 			pushProfileRanking()
 		}
@@ -326,11 +341,14 @@ export function useProfileCheck(params: {
 
 	return {
 		checkingProfiles,
+		measurementCancelling,
 		profileCheckProgress,
 		profileCheckTotal,
 		profileCheckResults,
 		checkDisabled,
 		rankedProfiles,
+		rankedWorkingProfiles,
+		bestProfile,
 		profileItems,
 		selectedProfileDetails,
 		registerEvents,

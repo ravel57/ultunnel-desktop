@@ -112,6 +112,9 @@ pub struct LocalSettings {
     #[serde(default)]
     pub subscription_updated_at: u64,
 
+    #[serde(default)]
+    pub license_profiles_migrated: bool,
+
     /// Локальная сеть (192.168/16, 10/8, 172.16/12 и т.п.) всегда напрямую, мимо VPN.
     #[serde(default = "default_true")]
     pub bypass_lan: bool,
@@ -275,6 +278,7 @@ impl Default for LocalSettings {
             subscription_auto_update: true,
             subscription_update_hours: default_subscription_update_hours(),
             subscription_updated_at: 0,
+            license_profiles_migrated: false,
             bypass_lan: true,
             profile_ranking: vec![],
             auto_update: true,
@@ -348,6 +352,16 @@ impl LocalSettings {
                                 }
                             }
                         }
+                        if let Some(encoded) = raw_val.get("device_access_key").and_then(|v| v.as_array()) {
+                            let sealed: Option<Vec<u8>> = encoded.iter()
+                                .map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok())).collect();
+                            v.access_key = sealed.and_then(|data| crate::device_license::open(&data, b"access-key").ok())
+                                .and_then(|data| String::from_utf8(data).ok()).unwrap_or_default();
+                        } else if !v.access_key.is_empty() {
+                            if let Err(error) = v.save(path) {
+                                tracing::warn!("Could not migrate the local access key: {error}");
+                            }
+                        }
                         return v;
                     }
                     Err(e) => tracing::error!(
@@ -385,8 +399,16 @@ impl LocalSettings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, s).map_err(|e| e.to_string())
+        let mut settings = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        if let Some(object) = settings.as_object_mut() {
+            object.remove("access_key");
+            if !self.access_key.is_empty() {
+                let sealed = crate::device_license::seal(self.access_key.as_bytes(), b"access-key")?;
+                object.insert("device_access_key".into(), serde_json::json!(sealed));
+            }
+        }
+        let json = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+        crate::device_license::write_atomic(path, &json)
     }
 }
 

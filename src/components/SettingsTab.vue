@@ -47,6 +47,12 @@
 			<div class="muted versionFooter">ULtunnel {{ update.currentVersion || '—' }}</div>
 		</template>
 
+		<SettingsLicenseSection
+			v-else-if="section === 'license'"
+			:access-key="accessKey"
+			:t="t"
+		/>
+
 		<SettingsAppSection
 			v-else-if="section === 'app'"
 			:appearance="appearance"
@@ -135,6 +141,7 @@ import {
 	type TranslateFn,
 	type UpdateState,
 } from '../types'
+import SettingsLicenseSection from './SettingsLicenseSection.vue'
 import SettingsAppSection from './SettingsAppSection.vue'
 import SettingsDnsSection from './SettingsDnsSection.vue'
 import SettingsLogsSection from './SettingsLogsSection.vue'
@@ -239,6 +246,8 @@ function sectionSummary(id: SettingsSectionId): string {
 						primary: props.dnsServers[0],
 					})
 				: props.t('summaryDnsFromProfile')
+		case 'license':
+			return ''
 		case 'logs':
 			return props.t('summaryLogs')
 	}

@@ -5229,13 +5229,14 @@ dependencies = [
 
 [[package]]
 name = "ultunnel-desktop"
-version = "0.7.1"
+version = "0.7.3"
 dependencies = [
  "axum",
  "cc",
  "futures-util",
  "libc",
  "reqwest",
+ "ring",
  "runas",
  "serde",
  "serde_json",

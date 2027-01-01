@@ -32,8 +32,8 @@
 									})
 								}}
 							</span>
-							<button type="button" class="linkBtn" @click="emit('cancelMeasurement')">
-								{{ t('stop') }}
+							<button type="button" class="linkBtn" :disabled="measurementCancelling" @click="emit('cancelMeasurement')">
+								{{ t(measurementCancelling ? 'stoppingMeasurement' : 'stop') }}
 							</button>
 						</template>
 
@@ -128,11 +128,27 @@
 
 				<div class="sheetList">
 					<button
+						type="button"
+						class="profileItem"
+						:class="{ selected: autoBestServer }"
+						:aria-pressed="autoBestServer"
+						:disabled="checkingProfiles || checkDisabled"
+						@click="emit('chooseBestProfile')"
+					>
+						<span class="profileItemBody">
+							<span class="profileItemName">{{ t('bestProfile') }}</span>
+							<span class="muted">{{ t('bestProfileDescription') }}</span>
+						</span>
+						<svg v-if="autoBestServer" class="profileCheckMark" viewBox="0 0 24 24" aria-hidden="true">
+							<path d="M5 12.5l4.5 4.5L19 7.5" />
+						</svg>
+					</button>
+					<button
 						v-for="p in filteredItems"
 						:key="p.name"
 						type="button"
 						class="profileItem"
-						:class="['state-' + p.state, { selected: p.name === selectedProfile }]"
+						:class="['state-' + p.state, { selected: !autoBestServer && p.name === selectedProfile }]"
 						:disabled="checkingProfiles"
 						@click="emit('chooseProfile', p.name)"
 					>
@@ -164,7 +180,7 @@
 						</span>
 
 						<svg
-							v-if="p.name === selectedProfile"
+							v-if="!autoBestServer && p.name === selectedProfile"
 							class="profileCheckMark"
 							viewBox="0 0 24 24"
 							aria-hidden="true"
@@ -192,9 +208,11 @@ const props = defineProps<{
 	open: boolean
 	profiles: string[]
 	selectedProfile: string
+	autoBestServer: boolean
 	profileItems: ProfileItemView[]
 	profileCheckResults: ProfileCheckResult[]
 	checkingProfiles: boolean
+	measurementCancelling: boolean
 	checkDisabled: boolean
 	profileCheckProgress: number
 	profileCheckTotal: number
@@ -205,6 +223,7 @@ const props = defineProps<{
 const emit = defineEmits<{
 	close: []
 	chooseProfile: [name: string]
+	chooseBestProfile: []
 	checkProfiles: [full: boolean, selectedProfiles?: string[]]
 	cancelMeasurement: []
 }>()
@@ -512,6 +531,7 @@ function startSelectedSpeedTest() {
 	flex-direction: column;
 	gap: 6px;
 	overflow-y: auto;
+	overscroll-behavior-y: none;
 	min-height: 0;
 	padding-bottom: 4px;
 }
@@ -522,6 +542,7 @@ function startSelectedSpeedTest() {
 
 .profileItem {
 	display: flex;
+	flex-shrink: 0;
 	align-items: center;
 	gap: 12px;
 	width: 100%;

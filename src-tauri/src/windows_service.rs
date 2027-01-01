@@ -427,7 +427,7 @@ fn stop_managed_singbox() {
 fn start_managed_singbox(config_path: &str, extra_args: &[String]) -> Result<u32, String> {
     let cfg = Path::new(config_path);
     if !cfg.is_file() {
-        return Err(format!("Файл конфига не найден: {}", cfg.display()));
+        return Err(format!("Файл конфигурации не найден: {}", cfg.display()));
     }
     let ext_ok = cfg
         .extension()

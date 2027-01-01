@@ -3,6 +3,7 @@ mod autostart;
 mod browser_api;
 mod browser_ext;
 mod configs;
+mod device_license;
 mod helper;
 mod i18n;
 #[cfg(any(target_os = "linux", all(unix, test)))]
@@ -134,6 +135,8 @@ pub fn run() {
                 .expect("cannot get app data dir");
             singbox::init_clash_api_secret(&app_data_dir);
             let settings_path = app_data_dir.join("config.json");
+            #[cfg(not(target_os = "windows"))]
+            let _ = std::fs::remove_file(app_data_dir.join("singbox.json"));
 
             let settings = LocalSettings::load(&settings_path);
             i18n::set_language(&settings.language);
@@ -197,6 +200,7 @@ pub fn run() {
             browser_ext::install_chrome_extension,
             browser_ext::open_chrome_extension,
             configs::get_access_key,
+            configs::get_license,
             i18n::get_system_language,
             configs::set_access_key,
             configs::get_selected_profile,

@@ -135,7 +135,7 @@ const emit = defineEmits<{
 .fab {
 	grid-column: 2;
 	grid-row: 1;
-	width: clamp(56px, 9.2vw, 82px);
+	width: clamp(76px, 12.4vw, 111px);
 	aspect-ratio: 1;
 	display: grid;
 	place-items: center;
@@ -161,16 +161,16 @@ const emit = defineEmits<{
 }
 
 .fabIcon {
-	width: 31px;
-	height: 31px;
+	width: 42px;
+	height: 42px;
 	fill: currentColor;
 }
 
 .vpnSpinner {
 	display: block;
 	box-sizing: border-box;
-	width: 27px;
-	height: 27px;
+	width: 36px;
+	height: 36px;
 	border: 2.5px solid currentColor;
 	border-right-color: transparent;
 	border-radius: 50%;

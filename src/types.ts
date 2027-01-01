@@ -7,7 +7,7 @@ export type ConnectionMode = 'tun' | 'proxy'
 export type VpnAction = 'starting' | 'stopping' | 'restarting'
 export type SplitListKey = 'bypassApps' | 'proxyApps' | 'bypassDomains' | 'proxyDomains'
 export type AppMatchMode = 'path' | 'name'
-export type SettingsSectionId = 'app' | 'routing' | 'dns' | 'logs'
+export type SettingsSectionId = 'app' | 'routing' | 'dns' | 'logs' | 'license'
 export type ProfileCheckStatus = 'pending' | 'checking' | 'success' | 'fail'
 
 export const TRAFFIC_HISTORY_LIMIT = 30
@@ -24,6 +24,7 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{
 	titleKey: TranslationKey
 	icon: string
 }> = [
+	{ id: 'license', titleKey: 'sectionLicense', icon: '⚿' },
 	{ id: 'app', titleKey: 'sectionApp', icon: '⚙' },
 	{ id: 'routing', titleKey: 'sectionRouting', icon: '⇄' },
 	{ id: 'dns', titleKey: 'sectionDns', icon: '◎' },
@@ -89,6 +90,8 @@ export type ConnectionView = {
 	upload: number
 	download: number
 	start: string
+	closedAt?: number
+	recentTraffic?: number
 }
 
 export type ConnectionsSnapshot = {

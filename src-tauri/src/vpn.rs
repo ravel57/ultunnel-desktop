@@ -210,7 +210,7 @@ pub(crate) async fn connect(app: &AppHandle, origin: Origin) -> Result<String, S
     let (settings, configs) = snapshot(&state);
     let candidates = connect_candidates(&settings, &configs);
     if candidates.is_empty() {
-        return Err(crate::i18n::tr("Не выбран конфиг", "No config selected").into());
+        return Err(crate::i18n::tr("Не выбран профиль", "No profile selected").into());
     }
     USER_WANTS_RUNNING.store(true, Ordering::SeqCst);
     info!(
@@ -501,7 +501,7 @@ async fn reconnect_loop(app: AppHandle, reason: String, switch_server: bool) {
             emit_status(&app, None);
             return;
         }
-        if PROFILE_CHECKING.load(Ordering::SeqCst) || state.singbox_starting.load(Ordering::SeqCst) {
+        if state.singbox_starting.load(Ordering::SeqCst) {
             continue;
         }
 
@@ -689,13 +689,17 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
             USER_WANTS_RUNNING.store(true, Ordering::SeqCst);
             let mut detected_mode = "tun";
             if let Ok(dir) = crate::paths::app_data_dir(&app) {
-                let singbox_text = std::fs::read_to_string(dir.join("singbox.json")).or_else(|_| {
-                    crate::paths::legacy_app_data_dir(&dir)
-                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no legacy dir"))
-                        .and_then(|legacy| std::fs::read_to_string(legacy.join("singbox.json")))
-                });
-                if let Ok(text) = singbox_text {
-                    if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) {
+                let current = std::fs::read(dir.join("singbox-state.bin")).ok()
+                    .and_then(|bytes| crate::device_license::open(&bytes, b"running-profile").ok());
+                let legacy_path = dir.join("singbox.json");
+                let data = current.or_else(|| std::fs::read(&legacy_path).ok());
+                if let Some(data) = data {
+                    if let Ok(sealed) = crate::device_license::seal(&data, b"running-profile") {
+                        if std::fs::write(dir.join("singbox-state.bin"), sealed).is_ok() {
+                            let _ = std::fs::remove_file(legacy_path);
+                        }
+                    }
+                    if let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&data) {
                         if let Some(port) = crate::singbox::parse_clash_api_port_from_config(&cfg) {
                             crate::singbox::set_clash_api_port(port);
                         }
@@ -713,6 +717,8 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
                 }
             }
             state.set_running_mode(Some(detected_mode));
+        } else if let Ok(dir) = crate::paths::app_data_dir(&app) {
+            let _ = std::fs::remove_file(dir.join("singbox.json"));
         }
     }
 
@@ -762,24 +768,28 @@ pub(crate) fn spawn_background_tasks(app: AppHandle, state: Arc<AppState>) {
 
 fn spawn_subscription_updater(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
-        // при старте подписку обновляет UI — первую фоновую проверку делаем позже
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        let already_migrated = state.settings.lock().unwrap().license_profiles_migrated;
+        if already_migrated {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+        }
         let mut retry_at = 0u64;
         loop {
             if EXITING.load(Ordering::SeqCst) {
                 return;
             }
-            let (enabled, hours, updated_at, has_key) = {
+            let (enabled, hours, updated_at, has_key, migrated) = {
                 let s = state.settings.lock().unwrap();
                 (
                     s.subscription_auto_update,
                     s.subscription_update_hours.max(1) as u64,
                     s.subscription_updated_at,
                     !s.access_key.trim().is_empty(),
+                    s.license_profiles_migrated,
                 )
             };
             let now = unix_now();
-            if enabled && has_key && now >= retry_at && now.saturating_sub(updated_at) >= hours * 3600 {
+            let due = enabled && now.saturating_sub(updated_at) >= hours * 3600;
+            if has_key && now >= retry_at && (!migrated || due) {
                 info!("Фоновое обновление подписки (интервал {} ч)", hours);
                 match refresh_configs(&state).await {
                     Ok(names) => {

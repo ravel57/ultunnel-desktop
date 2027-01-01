@@ -33,3 +33,9 @@ export function mergeMeasurement(result, previous, preserveSpeed) {
     speedError: previous?.speedError, speedMeasuredAt: previous?.speedMeasuredAt,
   } : {}), status: result.ok ? 'success' : 'fail'}
 }
+
+// The pinned profile must never pick failed, removed or unmeasured servers.
+export function bestProfile(names, results) {
+  const usable = new Set(results.filter(r => serverScore(r) !== null).map(r => r.name))
+  return rankProfiles(names, results).find(name => usable.has(name)) ?? null
+}

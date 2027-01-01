@@ -453,7 +453,7 @@ pub fn resolve_profile_session_endpoint(
     if let Some(sni) = sni {
         return session_endpoint_from_sni(sni);
     }
-    Err("В конфиге и соседних профилях сервера отсутствует SNI для замера скорости".into())
+    Err("В профилях сервера отсутствует SNI для замера скорости".into())
 }
 
 pub fn session_endpoint_from_sni(sni: &str) -> Result<String, String> {

@@ -5,7 +5,6 @@ use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
@@ -291,7 +290,7 @@ pub(crate) fn describe_check_failure(output: &str) -> String {
             "Профиль использует возможность, которой нет во встроенном ядре sing-box ({reason}). Обновите приложение"
         )
     } else {
-        format!("Ядро sing-box отклонило конфиг профиля: {reason}")
+        format!("Ядро sing-box отклонило настройки профиля: {reason}")
     }
 }
 
@@ -338,12 +337,8 @@ pub(crate) fn write_singbox_config(
     settings: &LocalSettings,
     all_configs: &[ProxyConfig],
     recovery_probe_port: Option<u16>,
-) -> Result<(PathBuf, BTreeMap<String, u16>), String> {
-    let dir = crate::paths::app_data_dir(app)?;
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-
-    let path: PathBuf = dir.join("singbox.json");
-
+    path: &Path,
+) -> Result<BTreeMap<String, u16>, String> {
     let mut v = cfg.clone();
 
     let proxy_mode = settings.is_proxy_mode();
@@ -464,13 +459,18 @@ pub(crate) fn write_singbox_config(
         error!("Не удалось сериализовать конфиг sing-box: {}", e);
         e.to_string()
     })?;
-    fs::write(&path, json).map_err(|e| {
+    #[cfg(target_os = "windows")]
+    if let Ok(dir) = crate::paths::app_data_dir(app) {
+        let sealed = crate::device_license::seal(json.as_bytes(), b"running-profile")?;
+        fs::write(dir.join("singbox-state.bin"), sealed).map_err(|error| error.to_string())?;
+    }
+    fs::write(path, json).map_err(|e| {
         error!("Не удалось записать {}: {}", path.display(), e);
         e.to_string()
     })?;
     info!("Конфиг sing-box записан: {}", path.display());
 
-    Ok((path, profile_socks_ports))
+    Ok(profile_socks_ports)
 }
 
 /// Принудительно включает `route.auto_detect_interface = true` (перезаписывая даже
@@ -559,12 +559,12 @@ mod tests {
     #[test]
     fn check_failure_other_and_naive() {
         let msg = describe_check_failure("FATAL[0000] initialize outbound[0]: missing server address");
-        assert_eq!(msg, "Ядро sing-box отклонило конфиг профиля: initialize outbound[0]: missing server address");
+        assert_eq!(msg, "Ядро sing-box отклонило настройки профиля: initialize outbound[0]: missing server address");
 
         let msg = describe_check_failure("FATAL[0000] create outbound[0]: naive outbound is not included in this build, rebuild with -tags with_naive_outbound");
         assert!(msg.contains("with_naive_outbound") && msg.contains("Naive"), "{msg}");
 
-        assert_eq!(describe_check_failure(""), "Ядро sing-box отклонило конфиг профиля: неизвестная ошибка");
+        assert_eq!(describe_check_failure(""), "Ядро sing-box отклонило настройки профиля: неизвестная ошибка");
     }
 
     #[test]
