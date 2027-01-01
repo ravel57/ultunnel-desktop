@@ -45,8 +45,10 @@
 				<tbody>
 					<tr v-for="device in status.devices" :key="device.id" :class="{ isCurrentRow: device.current }">
 						<td class="cellDevice">
-							<span class="platformName">{{ formatPlatform(device.platform) }}</span>
-							<span v-if="device.current" class="badge badgeCurrent">{{ t('licenseCurrent') }}</span>
+							<div class="cellDeviceInner">
+								<span class="platformName">{{ formatPlatform(device.platform) }}</span>
+								<span v-if="device.current" class="badge badgeCurrent">{{ t('licenseCurrent') }}</span>
+							</div>
 						</td>
 						<td class="cellDate">{{ formatDate(device.activatedAt) }}</td>
 						<td class="cellStatus">
@@ -249,13 +251,14 @@ onMounted(() => load())
 .licenseTable {
 	width: 100%;
 	border-collapse: collapse;
+	border-spacing: 0;
 	font-size: 14px;
 }
 
 .licenseTable thead th {
 	text-align: left;
-	padding: 10px 14px;
-	font-size: 12px;
+	padding: 10px 12px;
+	font-size: 11.5px;
 	font-weight: 650;
 	letter-spacing: 0.03em;
 	text-transform: uppercase;
@@ -265,8 +268,12 @@ onMounted(() => load())
 	white-space: nowrap;
 }
 
+.licenseTable thead th.colAction {
+	text-align: right;
+}
+
 .licenseTable tbody td {
-	padding: 12px 14px;
+	padding: 11px 12px;
 	border-bottom: 1px solid var(--divider);
 	vertical-align: middle;
 	color: var(--text);
@@ -276,20 +283,24 @@ onMounted(() => load())
 	border-bottom: none;
 }
 
-.licenseTable tbody tr:hover {
+.licenseTable tbody tr:hover td {
 	background: var(--hover);
 }
 
-.licenseTable tbody tr.isCurrentRow {
+.licenseTable tbody tr.isCurrentRow td {
 	background: rgba(var(--accent-rgb), 0.05);
 }
 
-.licenseTable tbody tr.isCurrentRow:hover {
+.licenseTable tbody tr.isCurrentRow:hover td {
 	background: rgba(var(--accent-rgb), 0.09);
 }
 
 .cellDevice {
-	display: flex;
+	white-space: nowrap;
+}
+
+.cellDeviceInner {
+	display: inline-flex;
 	align-items: center;
 	gap: 8px;
 	flex-wrap: wrap;
