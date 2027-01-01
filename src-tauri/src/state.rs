@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU16;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +49,9 @@ pub struct AppState {
     pub singbox_starting: AtomicBool,
     /// Активные локальные SOCKS5-порты по имени профиля (`profile -> port`) для браузерного плагина.
     pub profile_socks_ports: Mutex<BTreeMap<String, u16>>,
+    /// Локальный порт mixed-инбаунда (127.0.0.1:port), направляющего трафик в активный VPN-туннель
+    /// поверх direct-правил (используется для резервной загрузки обновлений через VPN).
+    pub tunnel_proxy_port: AtomicU16,
 }
 
 impl AppState {
@@ -62,8 +66,22 @@ impl AppState {
             });
         } else {
             *connected_since = None;
+            self.tunnel_proxy_port.store(0, Ordering::Relaxed);
         }
         self.running.store(running, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_tunnel_proxy_port(&self, port: Option<u16>) {
+        self.tunnel_proxy_port
+            .store(port.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub(crate) fn tunnel_proxy_port(&self) -> Option<u16> {
+        if !self.running.load(Ordering::Relaxed) {
+            return None;
+        }
+        let port = self.tunnel_proxy_port.load(Ordering::Relaxed);
+        (port != 0).then_some(port)
     }
 
     pub(crate) fn connection_state(&self) -> (bool, Option<u64>) {

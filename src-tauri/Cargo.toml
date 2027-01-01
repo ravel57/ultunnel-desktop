@@ -38,6 +38,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-dialog = "2"
 sha2 = "0.11"
 ring = "0.17"
+flate2 = "1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mobile)", "cfg(desktop)"] }

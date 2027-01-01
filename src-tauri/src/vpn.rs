@@ -819,6 +819,7 @@ mod tests {
                 name: n.to_string(),
                 subscription_url: None,
                 speedtest_base_url: None,
+                olcrtc_doc_url: None,
                 config: json!({}),
             })
             .collect()

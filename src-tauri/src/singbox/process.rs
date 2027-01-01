@@ -906,6 +906,12 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
             "Не выбран профиль"
         })?;
 
+    let state_arc = state.inner().clone();
+    // Только olcRTC дополнительно подтягивает актуальную комнату из Яндекс.Документа перед запуском,
+    // не требуя общего обновления профилей с сервера.
+    let selected_slice = [selected.clone()];
+    crate::olcrtc_doc::refresh_profiles_in_state(&state_arc, Some(&selected_slice)).await;
+
     // найти конфиг
     let (cfg, all_configs) = {
         let list = state.configs.lock().unwrap();
@@ -922,22 +928,29 @@ pub(crate) async fn start_with_recovery_probe(app: AppHandle, state: SharedState
 
     info!("Запуск VPN: профиль {:?}", selected);
     let started = Instant::now();
-    let state_arc = state.inner().clone();
     let settings = { state.settings.lock().unwrap().clone() };
     let runtime_dir = crate::device_license::RuntimeDirectory::new()?;
     let cfg_path = runtime_dir.path().join("singbox.json");
-    let profile_socks_ports = write_singbox_config(
+    let effective_probe_port = recovery_probe_port.or_else(|| {
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .ok()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+    });
+    let (profile_socks_ports, active_tunnel_port) = write_singbox_config(
         &app,
         &cfg.config,
         &settings,
         &all_configs,
-        recovery_probe_port,
+        effective_probe_port,
+        recovery_probe_port.is_some(),
         &cfg_path,
     )
     .map_err(|e| {
         error!("Запуск VPN не удался: не удалось подготовить конфиг профиля {:?}: {}", selected, e);
         e
     })?;
+    state.set_tunnel_proxy_port(active_tunnel_port);
     state.set_profile_socks_ports(profile_socks_ports);
     let cfg_path_str = cfg_path.to_string_lossy().to_string();
     if let Err(e) = begin_singbox_run(&app, &state_arc, &cfg_path) {

@@ -1850,6 +1850,7 @@ mod tests {
                 config: server_profile(),
                 speedtest_base_url: None,
                 subscription_url: None,
+                olcrtc_doc_url: None,
             },
             ProxyConfig {
                 name: "DE WireGuard".into(),
@@ -1865,6 +1866,7 @@ mod tests {
                 }),
                 speedtest_base_url: None,
                 subscription_url: None,
+                olcrtc_doc_url: None,
             },
             ProxyConfig {
                 name: "US Shadowsocks".into(),
@@ -1876,6 +1878,7 @@ mod tests {
                 }),
                 speedtest_base_url: None,
                 subscription_url: None,
+                olcrtc_doc_url: None,
             },
         ];
 

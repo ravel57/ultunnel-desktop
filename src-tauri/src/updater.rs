@@ -200,19 +200,222 @@ impl Drop for BusyGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Проверка версии
+// Проверка версии и резервный транспорт через VPN-туннель
 // ---------------------------------------------------------------------------
 
-fn http_client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
+const MAX_FALLBACK_CANDIDATES: usize = 6;
+
+#[derive(Debug, Clone)]
+struct FetchError {
+    message: String,
+    retryable: bool,
+}
+
+impl FetchError {
+    fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
+}
+
+fn http_client(timeout: Option<Duration>, proxy_port: Option<u16>) -> Result<reqwest::Client, FetchError> {
+    let connect_timeout = if proxy_port.is_some() {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(10)
+    };
     let mut b = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(connect_timeout)
         // сборку берём только с нашего хоста: перенаправление на чужой не выполняем
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("ultunnel-desktop/", env!("CARGO_PKG_VERSION")));
+    if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+            .map_err(|e| FetchError::retryable(e.to_string()))?;
+        b = b.proxy(proxy);
+    } else {
+        b = b.no_proxy();
+    }
     if let Some(t) = timeout {
         b = b.timeout(t);
     }
-    b.build().map_err(|e| e.to_string())
+    b.build().map_err(|e| FetchError::retryable(e.to_string()))
+}
+
+fn prioritize_fallback_candidates(
+    configs: &[crate::api::ProxyConfig],
+    selected: Option<&str>,
+) -> Vec<crate::api::ProxyConfig> {
+    let mut out = Vec::with_capacity(configs.len().min(MAX_FALLBACK_CANDIDATES));
+    if let Some(sel) = selected {
+        if let Some(cfg) = configs.iter().find(|c| c.name == sel) {
+            out.push(cfg.clone());
+        }
+    }
+    for cfg in configs {
+        if out.len() >= MAX_FALLBACK_CANDIDATES {
+            break;
+        }
+        if selected.is_some_and(|sel| sel == cfg.name) {
+            continue;
+        }
+        out.push(cfg.clone());
+    }
+    out
+}
+
+async fn probe_tunnel_port(port: u16) -> bool {
+    let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get("https://www.gstatic.com/generate_204")
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+async fn run_with_vpn_fallback<T, F, Fut>(app: &AppHandle, mut op: F) -> Result<T, String>
+where
+    F: FnMut(Option<u16>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, FetchError>>,
+{
+    let direct_err = match op(None).await {
+        Ok(v) => return Ok(v),
+        Err(e) if !e.retryable => return Err(e.message),
+        Err(e) => e,
+    };
+
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return Err(direct_err.message);
+    };
+    let state_arc = state.inner().clone();
+
+    if let Some(active_port) = state_arc.tunnel_proxy_port() {
+        warn!(
+            "Прямое подключение к серверу обновлений не удалось ({}); повтор через активный VPN-туннель (127.0.0.1:{active_port})",
+            direct_err.message
+        );
+        match op(Some(active_port)).await {
+            Ok(v) => return Ok(v),
+            Err(e) if !e.retryable => return Err(e.message),
+            Err(e) => {
+                warn!("Обновление через активный VPN-туннель не удалось ({}); пробуем временный туннель", e.message);
+            }
+        }
+    } else {
+        warn!(
+            "Прямое подключение к серверу обновлений не удалось ({}); пробуем резервную загрузку через временный VPN-туннель",
+            direct_err.message
+        );
+    }
+
+    let (selected, all_configs) = {
+        let sel = state_arc.settings.lock().unwrap().selected_config.clone();
+        let cfgs = state_arc.configs.lock().unwrap().clone();
+        (sel, cfgs)
+    };
+    let mut candidates = prioritize_fallback_candidates(&all_configs, selected.as_deref());
+    if candidates.is_empty() {
+        return Err(direct_err.message);
+    }
+
+    let candidate_names: Vec<String> = candidates.iter().map(|c| c.name.clone()).collect();
+    let (_, changed) =
+        crate::olcrtc_doc::refresh_profiles_in_state(&state_arc, Some(&candidate_names)).await;
+    if changed > 0 {
+        let refreshed = state_arc.configs.lock().unwrap().clone();
+        candidates = prioritize_fallback_candidates(&refreshed, selected.as_deref());
+    }
+
+    let (_guard, mapping) =
+        match crate::singbox::profile_check::start_temporary_tunnel(app, &candidates).await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("Не удалось поднять временный VPN-туннель для обновления: {}", e);
+                return Err(direct_err.message);
+            }
+        };
+
+    let probe_results = futures_util::future::join_all(
+        mapping.iter().map(|(name, port)| async move {
+            (name.clone(), *port, probe_tunnel_port(*port).await)
+        }),
+    )
+    .await;
+
+    let mut ports_to_try: Vec<(String, u16)> = probe_results
+        .iter()
+        .filter(|(_, _, ok)| *ok)
+        .map(|(n, p, _)| (n.clone(), *p))
+        .collect();
+    if ports_to_try.is_empty() {
+        ports_to_try = mapping.into_iter().take(2).collect();
+    }
+
+    let mut last_err = direct_err.message;
+    for (name, port) in ports_to_try {
+        info!("Резервный запрос обновления через временный VPN-туннель ({name}, 127.0.0.1:{port})");
+        match op(Some(port)).await {
+            Ok(v) => return Ok(v),
+            Err(e) if !e.retryable => return Err(e.message),
+            Err(e) => {
+                warn!("Временный VPN-туннель ({name}) не смог загрузить обновление: {}", e.message);
+                last_err = e.message;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn fetch_release_info(host: &str, current: &str, proxy_port: Option<u16>) -> Result<ReleaseInfo, FetchError> {
+    let url = reqwest::Url::parse_with_params(
+        &format!("https://{host}/update"),
+        &[("version", current), ("format", "json")],
+    )
+    .map_err(|e| FetchError::fatal(e.to_string()))?;
+    let r = http_client(Some(Duration::from_secs(20)), proxy_port)?
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| FetchError::retryable(format!("Сервер обновлений недоступен: {}", e.without_url())))?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(FetchError::fatal("На сервере пока нет сборки для этой платформы"));
+    }
+    if r.status().is_redirection() {
+        return Err(FetchError::fatal(format!(
+            "Сервер обновлений перенаправляет запрос (HTTP {}) — раздача ещё не настроена",
+            r.status()
+        )));
+    }
+    if r.status().is_server_error() {
+        return Err(FetchError::retryable(format!("Сервер обновлений ответил HTTP {}", r.status())));
+    }
+    if !r.status().is_success() {
+        return Err(FetchError::fatal(format!("Сервер обновлений ответил HTTP {}", r.status())));
+    }
+    r.json::<ReleaseInfo>()
+        .await
+        .map_err(|e| FetchError::fatal(format!("Некорректный ответ сервера обновлений: {}", e.without_url())))
 }
 
 pub(crate) async fn check(app: &AppHandle) -> Result<UpdateState, String> {
@@ -225,31 +428,10 @@ pub(crate) async fn check(app: &AppHandle) -> Result<UpdateState, String> {
         s.error = None;
     });
 
-    let result: Result<ReleaseInfo, String> = async {
-        let url = reqwest::Url::parse_with_params(
-            &format!("https://{host}/update"),
-            &[("version", current.as_str()), ("format", "json")],
-        )
-        .map_err(|e| e.to_string())?;
-        let r = http_client(Some(Duration::from_secs(20)))?
-            .get(url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| format!("Сервер обновлений недоступен: {}", e.without_url()))?;
-        if r.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err("На сервере пока нет сборки для этой платформы".into());
-        }
-        if r.status().is_redirection() {
-            return Err(format!("Сервер обновлений перенаправляет запрос (HTTP {}) — раздача ещё не настроена", r.status()));
-        }
-        if !r.status().is_success() {
-            return Err(format!("Сервер обновлений ответил HTTP {}", r.status()));
-        }
-        r.json::<ReleaseInfo>()
-            .await
-            .map_err(|e| format!("Некорректный ответ сервера обновлений: {}", e.without_url()))
-    }
+    let result = run_with_vpn_fallback(app, |proxy_port| {
+        let current = current.clone();
+        async move { fetch_release_info(host, &current, proxy_port).await }
+    })
     .await;
 
     match result {
@@ -411,39 +593,56 @@ async fn download(app: &AppHandle, release: &ReleaseInfo) -> Result<PathBuf, Str
         s.error = None;
     });
 
+    let part = target.with_extension("part");
     let result: Result<(), String> = async {
-        let resp = http_client(None)?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Не удалось скачать обновление: {}", e.without_url()))?;
-        if !resp.status().is_success() {
-            return Err(format!("Сервер обновлений ответил HTTP {}", resp.status()));
-        }
-        let total = resp.content_length().or(release.size_bytes);
-        let part = target.with_extension("part");
-        let mut file = fs::File::create(&part).map_err(|e| e.to_string())?;
-        let mut stream = resp.bytes_stream();
-        let mut done: u64 = 0;
-        let mut last_emit = Instant::now();
-        loop {
-            let next = tokio::time::timeout(Duration::from_secs(60), stream.next())
-                .await
-                .map_err(|_| "Скачивание обновления зависло (нет данных 60 с)".to_string())?;
-            let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|e| format!("Обрыв при скачивании обновления: {}", e.without_url()))?;
-            file.write_all(&chunk).map_err(|e| e.to_string())?;
-            done += chunk.len() as u64;
-            if last_emit.elapsed() >= Duration::from_millis(300) {
-                last_emit = Instant::now();
-                modify(app, |s| {
-                    s.downloaded_bytes = done;
-                    s.total_bytes = total;
+        run_with_vpn_fallback(app, |proxy_port| {
+            let url = url.clone();
+            let part = part.clone();
+            let app = app.clone();
+            let release = release.clone();
+            async move {
+                let _ = fs::remove_file(&part);
+                modify(&app, |s| {
+                    s.downloaded_bytes = 0;
+                    s.total_bytes = release.size_bytes;
                 });
+                let resp = http_client(None, proxy_port)?
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| FetchError::retryable(format!("Не удалось скачать обновление: {}", e.without_url())))?;
+                if resp.status().is_server_error() {
+                    return Err(FetchError::retryable(format!("Сервер обновлений ответил HTTP {}", resp.status())));
+                }
+                if !resp.status().is_success() {
+                    return Err(FetchError::fatal(format!("Сервер обновлений ответил HTTP {}", resp.status())));
+                }
+                let total = resp.content_length().or(release.size_bytes);
+                let mut file = fs::File::create(&part).map_err(|e| FetchError::fatal(e.to_string()))?;
+                let mut stream = resp.bytes_stream();
+                let mut done: u64 = 0;
+                let mut last_emit = Instant::now();
+                loop {
+                    let next = tokio::time::timeout(Duration::from_secs(60), stream.next())
+                        .await
+                        .map_err(|_| FetchError::retryable("Скачивание обновления зависло (нет данных 60 с)"))?;
+                    let Some(chunk) = next else { break };
+                    let chunk = chunk.map_err(|e| FetchError::retryable(format!("Обрыв при скачивании обновления: {}", e.without_url())))?;
+                    file.write_all(&chunk).map_err(|e| FetchError::fatal(e.to_string()))?;
+                    done += chunk.len() as u64;
+                    if last_emit.elapsed() >= Duration::from_millis(300) {
+                        last_emit = Instant::now();
+                        modify(&app, |s| {
+                            s.downloaded_bytes = done;
+                            s.total_bytes = total;
+                        });
+                    }
+                }
+                file.flush().map_err(|e| FetchError::fatal(e.to_string()))?;
+                Ok(())
             }
-        }
-        file.flush().map_err(|e| e.to_string())?;
-        drop(file);
+        })
+        .await?;
         if let Err(e) = verify_file(&part, release) {
             let _ = fs::remove_file(&part);
             return Err(e);
@@ -1062,5 +1261,31 @@ mod tests {
         assert_eq!(r.version, "1.4.2");
         assert!(r.mandatory && r.update_available);
         assert_eq!(r.size_bytes, Some(3_200_000));
+    }
+
+    #[test]
+    fn prioritizes_selected_profile_for_vpn_update_fallback() {
+        let make = |name: &str| crate::api::ProxyConfig {
+            name: name.into(),
+            subscription_url: None,
+            speedtest_base_url: None,
+            olcrtc_doc_url: None,
+            config: serde_json::json!({}),
+        };
+        let configs = vec![
+            make("DE-vless"),
+            make("NL-trojan"),
+            make("FI-olcrtc"),
+            make("FR-naive"),
+            make("EE-masque"),
+            make("RU-hysteria2"),
+            make("KG-shadowtls"),
+        ];
+        let picked = prioritize_fallback_candidates(&configs, Some("FI-olcrtc"));
+        let names: Vec<&str> = picked.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names.len(), MAX_FALLBACK_CANDIDATES);
+        assert_eq!(names[0], "FI-olcrtc");
+        assert_eq!(names[1], "DE-vless");
+        assert!(!names.contains(&"KG-shadowtls"));
     }
 }

@@ -436,8 +436,9 @@ async fn build_parallel_check_config(
 }
 
 pub(crate) const CHECK_CONFIG_FILE: &str = "singbox-profile-check.json";
+const UPDATE_TUNNEL_CONFIG_FILE: &str = "singbox-update-tunnel.json";
 
-struct CheckProcess {
+pub(crate) struct CheckProcess {
     child: Child,
     config: PathBuf,
     #[cfg(windows)]
@@ -457,10 +458,36 @@ async fn start_singbox_for_check(
     config: &Value,
     port: u16,
 ) -> Result<CheckProcess, String> {
+    start_singbox_process(app, config, port, CHECK_CONFIG_FILE, true).await
+}
+
+/// Запускает временный изолированный процесс `sing-box` (только локальные mixed-порты, без TUN и прав root)
+/// для резервной проверки/загрузки обновлений через VPN-туннель, когда прямой доступ заблокирован.
+pub(crate) async fn start_temporary_tunnel(
+    app: &AppHandle,
+    configs: &[ProxyConfig],
+) -> Result<(CheckProcess, Vec<(String, u16)>), String> {
+    let (merged, mapping, _) = build_parallel_check_config(app, configs).await;
+    let first_port = mapping
+        .first()
+        .map(|(_, port)| *port)
+        .ok_or_else(|| "Нет валидных профилей для временного VPN-туннеля".to_string())?;
+    let process =
+        start_singbox_process(app, &merged, first_port, UPDATE_TUNNEL_CONFIG_FILE, false).await?;
+    Ok((process, mapping))
+}
+
+async fn start_singbox_process(
+    app: &AppHandle,
+    config: &Value,
+    port: u16,
+    config_file: &str,
+    respect_check_cancel: bool,
+) -> Result<CheckProcess, String> {
     let bin = singbox_exe_path(app).ok_or("Бинарник sing-box не найден")?;
     let dir = crate::paths::app_data_dir(app)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(CHECK_CONFIG_FILE);
+    let path = dir.join(config_file);
     let json = serde_json::to_vec(config).map_err(|e| e.to_string())?;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -519,7 +546,7 @@ async fn start_singbox_for_check(
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if CANCELLED.load(Ordering::Relaxed) {
+            if respect_check_cancel && CANCELLED.load(Ordering::Relaxed) {
                 return Err("Проверка прервана".to_string());
             }
             if let Some(status) = process.child.try_wait().map_err(|e| e.to_string())? {
@@ -725,6 +752,22 @@ pub async fn check_profiles(
             },
         );
     }
+
+    let target_names: Vec<String> = configs.iter().map(|c| c.name.clone()).collect();
+    // Только olcRTC-профили дополнительно обновляют комнату из Яндекс.Документа перед проверкой.
+    let (_, changed) =
+        crate::olcrtc_doc::refresh_profiles_in_state(&state_arc, Some(&target_names)).await;
+    let configs = if changed > 0 {
+        let refreshed = state_arc.configs.lock().unwrap();
+        let wanted: HashSet<String> = target_names.into_iter().collect();
+        refreshed
+            .iter()
+            .filter(|c| wanted.contains(&c.name))
+            .cloned()
+            .collect()
+    } else {
+        configs
+    };
 
     let (merged_config, mapping, immediate_failures) =
         build_parallel_check_config(&app, &configs).await;

@@ -5233,6 +5233,7 @@ version = "0.7.3"
 dependencies = [
  "axum",
  "cc",
+ "flate2",
  "futures-util",
  "libc",
  "reqwest",

@@ -130,13 +130,33 @@ pub(crate) async fn refresh_configs(state: &Arc<AppState>) -> Result<Vec<String>
             info!("Сырые конфиги успешно загружены");
             v
         }
-        Err(e) => {
+        Err(crate::api::FetchConfigsError::License(e)) => {
+            error!("Ошибка лицензии при загрузке конфигов: {}", e);
+            return Err(e);
+        }
+        Err(crate::api::FetchConfigsError::Transport(e)) => {
+            let (docs_read, changed) = crate::olcrtc_doc::refresh_profiles_in_state(state, None).await;
+            if docs_read > 0 {
+                warn!(
+                    "Сервер недоступен ({}); локальные olcRTC-профили обновлены из Яндекс.Документа (документов={}, изменено={})",
+                    e, docs_read, changed
+                );
+                let names: Vec<String> = state
+                    .configs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect();
+                crate::tray::refresh_tray();
+                return Ok(names);
+            }
             error!("Ошибка загрузки конфигов: {}", e);
             return Err(e);
         }
     };
 
-    let configs = match normalize_configs(raw) {
+    let mut configs = match normalize_configs(raw) {
         Ok(v) => {
             info!("Конфиги успешно нормализованы, count={}", v.len());
             v
@@ -149,6 +169,12 @@ pub(crate) async fn refresh_configs(state: &Arc<AppState>) -> Result<Vec<String>
 
     if configs.is_empty() {
         return Err("No VPN profiles were returned".into());
+    }
+    // Только olcRTC дополнительно подтягивает актуальную комнату из Яндекс.Документа.
+    crate::olcrtc_doc::enrich_configs(&mut configs).await;
+    {
+        let existing = state.configs.lock().unwrap().clone();
+        crate::olcrtc_doc::preserve_rooms_if_missing(&mut configs, &existing);
     }
     {
         let mut settings = state.settings.lock().unwrap();

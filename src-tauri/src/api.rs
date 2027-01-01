@@ -8,19 +8,39 @@ pub struct ProxyConfig {
     pub subscription_url: Option<String>,
     #[serde(default, rename = "speedtestBaseUrl")]
     pub speedtest_base_url: Option<String>,
+    #[serde(default, rename = "olcrtcDocUrl")]
+    pub olcrtc_doc_url: Option<String>,
     pub config: Value, // sing-box JSON
+}
+
+pub(crate) enum FetchConfigsError {
+    License(String),
+    Transport(String),
+}
+
+impl FetchConfigsError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::License(msg) | Self::Transport(msg) => msg,
+        }
+    }
 }
 
 const LICENSE_API: &str = "https://admin.ultunnel.ru/api/v1/license";
 pub(crate) const API_HOST: &str = "admin.ultunnel.ru";
 
-pub async fn fetch_raw_configs(secret_key: &str) -> Result<Value, String> {
+pub(crate) async fn fetch_raw_configs(secret_key: &str) -> Result<Value, FetchConfigsError> {
     let platform = match std::env::consts::OS {
         "macos" => "macos",
         "windows" => "windows",
         _ => "linux",
     };
-    license_request(reqwest::Method::POST, &format!("profiles?platform={platform}&format=desktop"), secret_key).await
+    license_request_typed(
+        reqwest::Method::POST,
+        &format!("profiles?platform={platform}&format=desktop"),
+        secret_key,
+    )
+    .await
 }
 
 pub async fn license_status(secret_key: &str, revoke: Option<String>) -> Result<Value, String> {
@@ -35,25 +55,52 @@ pub async fn license_status(secret_key: &str, revoke: Option<String>) -> Result<
 }
 
 async fn license_request(method: reqwest::Method, path: &str, secret_key: &str) -> Result<Value, String> {
+    license_request_typed(method, path, secret_key)
+        .await
+        .map_err(FetchConfigsError::into_message)
+}
+
+async fn license_request_typed(
+    method: reqwest::Method,
+    path: &str,
+    secret_key: &str,
+) -> Result<Value, FetchConfigsError> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::none())
-        .build().map_err(|error| error.to_string())?;
-    let response = client.request(method, format!("{LICENSE_API}/{path}"))
+        .build()
+        .map_err(|error| FetchConfigsError::Transport(error.to_string()))?;
+    let device_key = crate::device_license::credential().map_err(FetchConfigsError::Transport)?;
+    let response = client
+        .request(method, format!("{LICENSE_API}/{path}"))
         .header("X-Access-Key", secret_key.trim())
-        .header("X-Device-Key", crate::device_license::credential()?)
-        .send().await.map_err(|error| error.without_url().to_string())?;
+        .header("X-Device-Key", device_key)
+        .send()
+        .await
+        .map_err(|error| FetchConfigsError::Transport(error.without_url().to_string()))?;
     match response.status().as_u16() {
-        200 => response.json().await.map_err(|error| error.without_url().to_string()),
-        409 if path.starts_with("profiles?") => Err(crate::i18n::tr(
-            "Все 5 активаций заняты.",
-            "All 5 activation slots are in use.",
-        ).into()),
-        410 if path.starts_with("profiles?") => Err(crate::i18n::tr(
-            "Доступ к VPN для этого устройства отозван.",
-            "VPN access for this device has been revoked.",
-        ).into()),
-        code => Err(format!("HTTP {code}")),
+        200 => response
+            .json()
+            .await
+            .map_err(|error| FetchConfigsError::Transport(error.without_url().to_string())),
+        401 => Err(FetchConfigsError::License("HTTP 401".into())),
+        403 if path.starts_with("profiles?") => Err(FetchConfigsError::License(
+            crate::i18n::tr("Подписка отключена.", "Subscription is disabled.").into(),
+        )),
+        403 => Err(FetchConfigsError::License("HTTP 403".into())),
+        409 if path.starts_with("profiles?") => Err(FetchConfigsError::License(
+            crate::i18n::tr("Все 5 активаций заняты.", "All 5 activation slots are in use.").into(),
+        )),
+        409 => Err(FetchConfigsError::License("HTTP 409".into())),
+        410 if path.starts_with("profiles?") => Err(FetchConfigsError::License(
+            crate::i18n::tr(
+                "Доступ к VPN для этого устройства отозван.",
+                "VPN access for this device has been revoked.",
+            )
+            .into(),
+        )),
+        410 => Err(FetchConfigsError::License("HTTP 410".into())),
+        code => Err(FetchConfigsError::Transport(format!("HTTP {code}"))),
     }
 }
 
@@ -81,10 +128,22 @@ pub fn normalize_configs(raw: Value) -> Result<Vec<ProxyConfig>, String> {
             return Err("Поле data не является массивом".into());
         }
     } else if looks_like_singbox_config(&raw) {
+        let mut raw = raw;
+        let olcrtc_doc_url = if crate::olcrtc_doc::is_olcrtc_config(&raw) {
+            crate::olcrtc_doc::ensure_ice_hint_if_olcrtc(&mut raw);
+            raw.get("olcrtcDocUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
         return Ok(vec![ProxyConfig {
             name: "Default".into(),
             subscription_url: raw.get("subscriptionUrl").and_then(Value::as_str).map(str::to_string),
             speedtest_base_url: raw.get("speedtestBaseUrl").and_then(Value::as_str).map(str::to_string),
+            olcrtc_doc_url,
             config: raw,
         }]);
     } else {
@@ -146,11 +205,25 @@ pub fn normalize_configs(raw: Value) -> Result<Vec<ProxyConfig>, String> {
                     })
                     .unwrap_or_else(|| "unknown".to_string());
                 let name = format!("{}-{}", server, protocol);
+                let olcrtc_doc_url = if protocol == "olcrtc" {
+                    item.get("olcrtcDocUrl")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+                let mut cfg_out = cfg_v.clone();
+                if protocol == "olcrtc" {
+                    crate::olcrtc_doc::ensure_ice_hint_if_olcrtc(&mut cfg_out);
+                }
                 out.push(ProxyConfig {
                     name,
                     subscription_url: item.get("subscriptionUrl").and_then(Value::as_str).map(str::to_string),
                     speedtest_base_url: item.get("speedtestBaseUrl").and_then(Value::as_str).map(str::to_string),
-                    config: cfg_v.clone(),
+                    olcrtc_doc_url,
+                    config: cfg_out,
                 });
             }
             continue;

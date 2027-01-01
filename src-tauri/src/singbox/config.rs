@@ -337,8 +337,9 @@ pub(crate) fn write_singbox_config(
     settings: &LocalSettings,
     all_configs: &[ProxyConfig],
     recovery_probe_port: Option<u16>,
+    strict_probe: bool,
     path: &Path,
-) -> Result<BTreeMap<String, u16>, String> {
+) -> Result<(BTreeMap<String, u16>, Option<u16>), String> {
     let mut v = cfg.clone();
 
     let proxy_mode = settings.is_proxy_mode();
@@ -429,9 +430,14 @@ pub(crate) fn write_singbox_config(
         info!("Режим прокси (без прав администратора): mixed inbound на 127.0.0.1:{}", proxy_port);
     }
     let (proxy_tag, direct_tag) = health_check_tags(&v);
+    let mut active_tunnel_port = None;
     if let Some(port) = recovery_probe_port {
-        let proxy = proxy_tag.as_deref().ok_or("В профиле отсутствует прокси для проверки скорости")?;
-        apply_recovery_probe(&mut v, port, proxy)?;
+        if let Some(proxy) = proxy_tag.as_deref() {
+            apply_recovery_probe(&mut v, port, proxy)?;
+            active_tunnel_port = Some(port);
+        } else if strict_probe {
+            return Err("В профиле отсутствует прокси для проверки скорости".into());
+        }
     }
     crate::vpn::set_health_tags(proxy_tag, direct_tag);
     ensure_clash_api(&mut v);
@@ -470,7 +476,7 @@ pub(crate) fn write_singbox_config(
     })?;
     info!("Конфиг sing-box записан: {}", path.display());
 
-    Ok(profile_socks_ports)
+    Ok((profile_socks_ports, active_tunnel_port))
 }
 
 /// Принудительно включает `route.auto_detect_interface = true` (перезаписывая даже

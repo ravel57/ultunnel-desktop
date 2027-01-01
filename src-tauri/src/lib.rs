@@ -11,6 +11,7 @@ mod linux;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_smjobbless;
+mod olcrtc_doc;
 mod paths;
 mod settings;
 #[cfg(target_os = "windows")]
@@ -171,6 +172,7 @@ pub fn run() {
                 singbox_log_offset: AtomicU64::new(0),
                 singbox_starting: AtomicBool::new(false),
                 profile_socks_ports: Mutex::new(std::collections::BTreeMap::new()),
+                tunnel_proxy_port: std::sync::atomic::AtomicU16::new(0),
             });
 
             app.manage(state.clone());
